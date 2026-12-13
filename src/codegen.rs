@@ -57,6 +57,7 @@ impl<'a> Codegen<'a> {
         self.emit_composite_type_defs();
         self.emit_clone_and_list_helpers();
         self.emit_refinement_parsers();
+        self.emit_stdlib_helpers();
         self.emit_fn_forward_decls();
         self.emit_fn_defs();
         if self.test_mode {
@@ -460,6 +461,41 @@ static inline MnStr mn_bool_to_str(bool _v) {{
     return _v ? mn_str_lit("true", 4) : mn_str_lit("false", 5);
 }}
 
+static inline bool mn_str_starts_with(MnStr _s, MnStr _prefix) {{
+    if (_prefix.len > _s.len) return false;
+    if (_prefix.len == 0) return true;
+    return memcmp(_s.data, _prefix.data, (size_t)_prefix.len) == 0;
+}}
+
+static inline MnStr mn_str_replace(MnStr _s, MnStr _from, MnStr _to) {{
+    if (_from.len <= 0 || _from.len > _s.len) return _s;
+    int64_t _count = 0;
+    for (int64_t _i = 0; _i <= _s.len - _from.len; ) {{
+        if (memcmp(_s.data + _i, _from.data, (size_t)_from.len) == 0) {{
+            _count++;
+            _i += _from.len;
+        }} else {{
+            _i++;
+        }}
+    }}
+    if (_count == 0) return _s;
+    int64_t _new_len = _s.len + _count * (_to.len - _from.len);
+    char* _buf = (char*)malloc((size_t)_new_len + 1);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    int64_t _pos = 0;
+    for (int64_t _i = 0; _i < _s.len; ) {{
+        if (_i <= _s.len - _from.len && memcmp(_s.data + _i, _from.data, (size_t)_from.len) == 0) {{
+            if (_to.len > 0) memcpy(_buf + _pos, _to.data, (size_t)_to.len);
+            _pos += _to.len;
+            _i += _from.len;
+        }} else {{
+            _buf[_pos++] = _s.data[_i++];
+        }}
+    }}
+    _buf[_new_len] = '\0';
+    return mn_str_lit(_buf, _new_len);
+}}
+
 typedef struct MnOpt_MnStr MnOpt_MnStr;
 struct MnOpt_MnStr {{
     bool is_some;
@@ -491,7 +527,24 @@ typedef struct {{
     int env_count;
     MnStr env_keys[32];
     MnStr env_vals[32];
+    int argc;
+    char** argv;
 }} MnCtx;
+
+static inline bool mn_fs_exists(MnCtx* _ctx, MnStr _path) {{
+    (void)_ctx;
+    char* _pbuf = (char*)malloc((size_t)_path.len + 1);
+    if (!_pbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_path.len > 0) memcpy(_pbuf, _path.data, (size_t)_path.len);
+    _pbuf[_path.len] = '\0';
+    FILE* _f = fopen(_pbuf, "rb");
+    free(_pbuf);
+    if (_f) {{
+        fclose(_f);
+        return true;
+    }}
+    return false;
+}}
 
 static inline uint8_t mn_io_println(MnCtx* _ctx, MnStr _s) {{
     (void)_ctx;
@@ -1175,6 +1228,186 @@ static inline int64_t mn_list_{id}_len(MnList_{id} _l) {{
         }
     }
 
+    fn emit_stdlib_helpers(&mut self) {
+        if self.lists.contains_key("MnStr") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnList_MnStr mn_env_args(MnCtx* _ctx) {{
+    MnList_MnStr _out = mn_list_MnStr_new();
+    if (_ctx == NULL || _ctx->argv == NULL) return _out;
+    for (int _i = 1; _i < _ctx->argc; _i++) {{
+        size_t _n = strlen(_ctx->argv[_i]);
+        mn_list_MnStr_push(&_out, mn_str_lit(_ctx->argv[_i], (int64_t)_n));
+    }}
+    return _out;
+}}
+
+static inline MnList_MnStr mn_str_split(MnStr _s, MnStr _sep) {{
+    MnList_MnStr _out = mn_list_MnStr_new();
+    if (_sep.len <= 0) {{
+        mn_list_MnStr_push(&_out, _s);
+        return _out;
+    }}
+    int64_t _start = 0;
+    for (int64_t _i = 0; _i <= _s.len - _sep.len; ) {{
+        if (memcmp(_s.data + _i, _sep.data, (size_t)_sep.len) == 0) {{
+            int64_t _seg_len = _i - _start;
+            char* _buf = (char*)malloc((size_t)_seg_len + 1);
+            if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+            if (_seg_len > 0) memcpy(_buf, _s.data + _start, (size_t)_seg_len);
+            _buf[_seg_len] = '\0';
+            mn_list_MnStr_push(&_out, mn_str_lit(_buf, _seg_len));
+            _i += _sep.len;
+            _start = _i;
+        }} else {{
+            _i++;
+        }}
+    }}
+    int64_t _tail_len = _s.len - _start;
+    if (_tail_len < 0) _tail_len = 0;
+    char* _buf = (char*)malloc((size_t)_tail_len + 1);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_tail_len > 0) memcpy(_buf, _s.data + _start, (size_t)_tail_len);
+    _buf[_tail_len] = '\0';
+    mn_list_MnStr_push(&_out, mn_str_lit(_buf, _tail_len));
+    return _out;
+}}
+
+static inline MnList_MnStr mn_str_lines(MnStr _s) {{
+    MnList_MnStr _out = mn_list_MnStr_new();
+    if (_s.len == 0) return _out;
+    int64_t _start = 0;
+    for (int64_t _i = 0; _i < _s.len; _i++) {{
+        if (_s.data[_i] == '\n') {{
+            int64_t _end = _i;
+            if (_end > _start && _s.data[_end - 1] == '\r') _end--;
+            int64_t _seg_len = _end - _start;
+            char* _buf = (char*)malloc((size_t)_seg_len + 1);
+            if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+            if (_seg_len > 0) memcpy(_buf, _s.data + _start, (size_t)_seg_len);
+            _buf[_seg_len] = '\0';
+            mn_list_MnStr_push(&_out, mn_str_lit(_buf, _seg_len));
+            _start = _i + 1;
+        }}
+    }}
+    if (_start < _s.len) {{
+        int64_t _end = _s.len;
+        if (_end > _start && _s.data[_end - 1] == '\r') _end--;
+        int64_t _seg_len = _end - _start;
+        char* _buf = (char*)malloc((size_t)_seg_len + 1);
+        if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        if (_seg_len > 0) memcpy(_buf, _s.data + _start, (size_t)_seg_len);
+        _buf[_seg_len] = '\0';
+        mn_list_MnStr_push(&_out, mn_str_lit(_buf, _seg_len));
+    }}
+    return _out;
+}}
+"#
+            );
+        }
+
+        if self.results.contains_key("MnStr_MnStr") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnRes_MnStr_MnStr mn_fs_read_to_str(MnCtx* _ctx, MnStr _path) {{
+    (void)_ctx;
+    MnRes_MnStr_MnStr _r = {{0}};
+    char* _pbuf = (char*)malloc((size_t)_path.len + 1);
+    if (!_pbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_path.len > 0) memcpy(_pbuf, _path.data, (size_t)_path.len);
+    _pbuf[_path.len] = '\0';
+    FILE* _f = fopen(_pbuf, "rb");
+    free(_pbuf);
+    if (!_f) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("failed to open file for reading", 31);
+        return _r;
+    }}
+    fseek(_f, 0, SEEK_END);
+    long _sz = ftell(_f);
+    fseek(_f, 0, SEEK_SET);
+    if (_sz < 0) _sz = 0;
+    char* _buf = (char*)malloc((size_t)_sz + 1);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    size_t _read = (_sz > 0) ? fread(_buf, 1, (size_t)_sz, _f) : 0;
+    fclose(_f);
+    _buf[_read] = '\0';
+    _r.is_err = false;
+    _r.val.ok = mn_str_lit(_buf, (int64_t)_read);
+    return _r;
+}}
+"#
+            );
+        }
+
+        if self.results.contains_key("uint8_t_MnStr") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnRes_uint8_t_MnStr mn_fs_write_str(MnCtx* _ctx, MnStr _path, MnStr _content) {{
+    (void)_ctx;
+    MnRes_uint8_t_MnStr _r = {{0}};
+    char* _pbuf = (char*)malloc((size_t)_path.len + 1);
+    if (!_pbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_path.len > 0) memcpy(_pbuf, _path.data, (size_t)_path.len);
+    _pbuf[_path.len] = '\0';
+    FILE* _f = fopen(_pbuf, "wb");
+    free(_pbuf);
+    if (!_f) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("failed to open file for writing", 31);
+        return _r;
+    }}
+    if (_content.len > 0 && _content.data != NULL) {{
+        size_t _wrote = fwrite(_content.data, 1, (size_t)_content.len, _f);
+        if ((int64_t)_wrote != _content.len) {{
+            fclose(_f);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("short write to file", 19);
+            return _r;
+        }}
+    }}
+    fclose(_f);
+    _r.is_err = false;
+    _r.val.ok = 0;
+    return _r;
+}}
+"#
+            );
+        }
+
+        if self.results.contains_key("int64_t_MnStr") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnRes_int64_t_MnStr mn_int_parse(MnStr _s) {{
+    MnRes_int64_t_MnStr _r = {{0}};
+    MnStr _t = mn_str_trim(_s);
+    if (_t.len == 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("empty integer string", 20);
+        return _r;
+    }}
+    char* _buf = (char*)malloc((size_t)_t.len + 1);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_buf, _t.data, (size_t)_t.len);
+    _buf[_t.len] = '\0';
+    char* _end = NULL;
+    long long _val = strtoll(_buf, &_end, 10);
+    bool _ok = (_end != _buf && *_end == '\0');
+    free(_buf);
+    if (!_ok) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("invalid integer", 15);
+        return _r;
+    }}
+    _r.is_err = false;
+    _r.val.ok = (int64_t)_val;
+    return _r;
+}}
+"#
+            );
+        }
+    }
+
     fn fn_sig_for_decl(&self, f: &FnDecl) -> FnSig {
         if let Some(sig) = self.checked.functions.get(&f.name) {
             return sig.clone();
@@ -1348,7 +1581,9 @@ static inline int64_t mn_list_{id}_len(MnList_{id} _l) {{
             return;
         }
 
-        let _ = writeln!(self.out, "int main(void) {{");
+        let _ = writeln!(self.out, "int main(int _argc, char** _argv) {{");
+        let _ = writeln!(self.out, "    (void)_argc;");
+        let _ = writeln!(self.out, "    (void)_argv;");
         if let Some(main_sig) = self.checked.functions.get("main").cloned().or_else(|| {
             self.checked.program.items.iter().find_map(|i| {
                 if let Item::Fn(f) = i {
@@ -1363,6 +1598,8 @@ static inline int64_t mn_list_{id}_len(MnList_{id} _l) {{
             })
         }) {
             let _ = writeln!(self.out, "    MnCtx _ctx_val = {{0}};");
+            let _ = writeln!(self.out, "    _ctx_val.argc = _argc;");
+            let _ = writeln!(self.out, "    _ctx_val.argv = _argv;");
             let _ = writeln!(self.out, "    MnCtx* _ctx = &_ctx_val;");
             let _ = writeln!(self.out, "    (void)_ctx;");
             let call = if main_sig.uses.is_empty() {
@@ -1798,7 +2035,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Stmt::Expr(e) = last {
                 let v = self.emit_expr(e);
                 let canon_expected = self.cg.canonical_type(expected_ty);
-                if canon_expected != Type::Unit && canon_expected != Type::Unknown {
+                let actual = self.cg.canonical_type(&self.expr_type(e));
+                if canon_expected != Type::Unit
+                    && canon_expected != Type::Unknown
+                    && actual == canon_expected
+                {
                     let cloned = self.cg.clone_expr(&canon_expected, &v);
                     self.emit_line(&format!("{} = {};", tvar, cloned));
                 } else {
@@ -2301,7 +2542,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.register_local(&bname, cname, bty);
                     }
                     let body_val = self.emit_expr(&arm.body);
-                    if res_ty != Type::Unit && res_ty != Type::Unknown {
+                    let arm_ty = self.cg.canonical_type(&self.expr_type(&arm.body));
+                    let canon_res = self.cg.canonical_type(&res_ty);
+                    if canon_res != Type::Unit && canon_res != Type::Unknown && arm_ty == canon_res {
                         let cloned = self.cg.clone_expr(&res_ty, &body_val);
                         self.emit_line(&format!("{} = {};", res_tmp, cloned));
                     } else {
@@ -3034,6 +3277,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 let k = self.emit_expr(&args[0]);
                                 return format!("mn_env_get(_ctx, {})", k);
                             }
+                            ("Env", "args") if args.is_empty() => {
+                                return "mn_env_args(_ctx)".to_string();
+                            }
+                            ("Fs", "read_to_str") if args.len() == 1 => {
+                                let p = self.emit_expr(&args[0]);
+                                return format!("mn_fs_read_to_str(_ctx, {})", p);
+                            }
+                            ("Fs", "write_str") if args.len() == 2 => {
+                                let p = self.emit_expr(&args[0]);
+                                let c = self.emit_expr(&args[1]);
+                                return format!("mn_fs_write_str(_ctx, {}, {})", p, c);
+                            }
+                            ("Fs", "exists") if args.len() == 1 => {
+                                let p = self.emit_expr(&args[0]);
+                                return format!("mn_fs_exists(_ctx, {})", p);
+                            }
                             ("Rand", "int") if args.len() == 2 => {
                                 let lo = self.emit_expr(&args[0]);
                                 let hi = self.emit_expr(&args[1]);
@@ -3047,6 +3306,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 let a = self.emit_expr(&args[0]);
                                 let b = self.emit_expr(&args[1]);
                                 return format!("mn_int_div({}, {})", a, b);
+                            }
+                            ("Int", "parse") if args.len() == 1 => {
+                                let a = self.emit_expr(&args[0]);
+                                return format!("mn_int_parse({})", a);
                             }
                             ("Int", "abs") if args.len() == 1 => {
                                 let a = self.emit_expr(&args[0]);
@@ -3088,6 +3351,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             ("Str", "trim") if args.len() == 1 => {
                                 let a = self.emit_expr(&args[0]);
                                 return format!("mn_str_trim({})", a);
+                            }
+                            ("Str", "lines") if args.len() == 1 => {
+                                let a = self.emit_expr(&args[0]);
+                                return format!("mn_str_lines({})", a);
+                            }
+                            ("Str", "split") if args.len() == 2 => {
+                                let a = self.emit_expr(&args[0]);
+                                let b = self.emit_expr(&args[1]);
+                                return format!("mn_str_split({}, {})", a, b);
+                            }
+                            ("Str", "starts_with") if args.len() == 2 => {
+                                let a = self.emit_expr(&args[0]);
+                                let b = self.emit_expr(&args[1]);
+                                return format!("mn_str_starts_with({}, {})", a, b);
+                            }
+                            ("Str", "replace") if args.len() == 3 => {
+                                let a = self.emit_expr(&args[0]);
+                                let b = self.emit_expr(&args[1]);
+                                let c = self.emit_expr(&args[2]);
+                                return format!("mn_str_replace({}, {}, {})", a, b, c);
                             }
                             ("List", "new") if args.is_empty() => {
                                 let ty = self.expr_type(call_expr);
@@ -3169,6 +3452,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         "trim" if args.is_empty() => {
                             let s = self.emit_expr(base);
                             return format!("mn_str_trim({})", s);
+                        }
+                        "concat" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let other = self.emit_expr(&args[0]);
+                            return format!("mn_str_concat({}, {})", s, other);
+                        }
+                        "lines" if args.is_empty() => {
+                            let s = self.emit_expr(base);
+                            return format!("mn_str_lines({})", s);
+                        }
+                        "split" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let sep = self.emit_expr(&args[0]);
+                            return format!("mn_str_split({}, {})", s, sep);
+                        }
+                        "starts_with" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let p = self.emit_expr(&args[0]);
+                            return format!("mn_str_starts_with({}, {})", s, p);
+                        }
+                        "replace" if args.len() == 2 => {
+                            let s = self.emit_expr(base);
+                            let f = self.emit_expr(&args[0]);
+                            let t = self.emit_expr(&args[1]);
+                            return format!("mn_str_replace({}, {}, {})", s, f, t);
                         }
                         _ => {}
                     },

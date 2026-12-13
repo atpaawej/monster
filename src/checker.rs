@@ -11,7 +11,7 @@ use crate::types::{
     CheckedProgram, EnumInfo, FnSig, StructInfo, Type, TypeAliasInfo, VariantInfo,
 };
 
-const VALID_CAPS: &[&str] = &["Io", "Clock", "Env", "Rand", "Net"];
+const VALID_CAPS: &[&str] = &["Io", "Clock", "Env", "Rand", "Net", "Fs"];
 const BUILTIN_TYPES: &[&str] = &[
     "Int", "Float", "Bool", "Str", "Unit", "List", "Option", "Result",
 ];
@@ -2076,24 +2076,82 @@ impl Checker {
 
             "Env" => {
                 self.record_node_type(ns_span, &Type::Unit);
-                if method == "get" {
-                    self.require_capability("Env", call_span, "`Env.get` requires capability `Env`");
-                    if self.expect_arg_count("Env.get", 1, args.len(), call_span) {
-                        let ty = self.check_expr(&args[0], Some(&Type::Str));
-                        self.expect_type(&ty, &Type::Str, args[0].span, "`Env.get` expects `Str`");
-                    } else {
-                        self.check_args_fallback(args);
+                match method {
+                    "get" => {
+                        self.require_capability("Env", call_span, "`Env.get` requires capability `Env`");
+                        if self.expect_arg_count("Env.get", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&ty, &Type::Str, args[0].span, "`Env.get` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Option(Box::new(Type::Str)))
                     }
-                    Some(Type::Option(Box::new(Type::Str)))
-                } else {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
-                        call_span,
-                        format!("`Env` has no method `{}`", method),
-                    ));
-                    Some(Type::Unknown)
+                    "args" => {
+                        self.require_capability("Env", call_span, "`Env.args` requires capability `Env`");
+                        if !self.expect_arg_count("Env.args", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::List(Box::new(Type::Str)))
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Env` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
+                }
+            }
+
+            "Fs" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                match method {
+                    "read_to_str" => {
+                        self.require_capability("Fs", call_span, "`Fs.read_to_str` requires capability `Fs`");
+                        if self.expect_arg_count("Fs.read_to_str", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&ty, &Type::Str, args[0].span, "`Fs.read_to_str` expects path `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str)))
+                    }
+                    "write_str" => {
+                        self.require_capability("Fs", call_span, "`Fs.write_str` requires capability `Fs`");
+                        if self.expect_arg_count("Fs.write_str", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&t0, &Type::Str, args[0].span, "`Fs.write_str` expects path `Str`");
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(&t1, &Type::Str, args[1].span, "`Fs.write_str` expects content `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Unit), Box::new(Type::Str)))
+                    }
+                    "exists" => {
+                        self.require_capability("Fs", call_span, "`Fs.exists` requires capability `Fs`");
+                        if self.expect_arg_count("Fs.exists", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&ty, &Type::Str, args[0].span, "`Fs.exists` expects path `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Bool)
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Fs` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
                 }
             }
 
@@ -2153,6 +2211,15 @@ impl Checker {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Option(Box::new(Type::Int)))
+                    }
+                    "parse" => {
+                        if self.expect_arg_count("Int.parse", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&ty, &Type::Str, args[0].span, "`Int.parse` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Int), Box::new(Type::Str)))
                     }
                     _ => {
                         self.check_args_fallback(args);
@@ -2271,6 +2338,50 @@ impl Checker {
                             self.expect_type(&t0, &Type::Str, args[0].span, "`Str.concat` expects `Str`");
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
                             self.expect_type(&t1, &Type::Str, args[1].span, "`Str.concat` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Str)
+                    }
+                    "lines" => {
+                        if self.expect_arg_count("Str.lines", 1, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.lines` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::List(Box::new(Type::Str)))
+                    }
+                    "split" => {
+                        if self.expect_arg_count("Str.split", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.split` expects `Str`");
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.split` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::List(Box::new(Type::Str)))
+                    }
+                    "starts_with" => {
+                        if self.expect_arg_count("Str.starts_with", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.starts_with` expects `Str`");
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.starts_with` expects `Str`");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Bool)
+                    }
+                    "replace" => {
+                        if self.expect_arg_count("Str.replace", 3, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.replace` expects `Str`");
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.replace` expects `Str`");
+                            let t2 = self.check_expr(&args[2], Some(&Type::Str));
+                            self.expect_type(&t2, &Type::Str, args[2].span, "`Str.replace` expects `Str`");
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2524,6 +2635,41 @@ impl Checker {
                     if self.expect_arg_count("Str.concat", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Str));
                         self.expect_type(&ty, &Type::Str, args[0].span, "`concat` expects `Str`");
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Str
+                }
+                "lines" => {
+                    if !self.expect_arg_count("Str.lines", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    Type::List(Box::new(Type::Str))
+                }
+                "split" => {
+                    if self.expect_arg_count("Str.split", 1, args.len(), call_span) {
+                        let ty = self.check_expr(&args[0], Some(&Type::Str));
+                        self.expect_type(&ty, &Type::Str, args[0].span, "`split` expects `Str`");
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::List(Box::new(Type::Str))
+                }
+                "starts_with" => {
+                    if self.expect_arg_count("Str.starts_with", 1, args.len(), call_span) {
+                        let ty = self.check_expr(&args[0], Some(&Type::Str));
+                        self.expect_type(&ty, &Type::Str, args[0].span, "`starts_with` expects `Str`");
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Bool
+                }
+                "replace" => {
+                    if self.expect_arg_count("Str.replace", 2, args.len(), call_span) {
+                        let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                        self.expect_type(&t0, &Type::Str, args[0].span, "`replace` expects `Str`");
+                        let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                        self.expect_type(&t1, &Type::Str, args[1].span, "`replace` expects `Str`");
                     } else {
                         self.check_args_fallback(args);
                     }

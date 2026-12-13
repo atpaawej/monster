@@ -199,7 +199,7 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 }
 
-fn run_temp_binary(file: &str, test_mode: bool) -> i32 {
+fn run_temp_binary(file: &str, test_mode: bool, extra_args: &[String]) -> i32 {
     let bin_name = format!(
         "monster_bin_{}_{}",
         process::id(),
@@ -213,7 +213,7 @@ fn run_temp_binary(file: &str, test_mode: bool) -> i32 {
         return code;
     }
 
-    let status = Command::new(&bin_path).status();
+    let status = Command::new(&bin_path).args(extra_args).status();
     let _ = fs::remove_file(&bin_path);
     match status {
         Ok(s) => s.code().unwrap_or(1),
@@ -225,11 +225,16 @@ fn run_temp_binary(file: &str, test_mode: bool) -> i32 {
 }
 
 fn cmd_run(args: &[String]) -> i32 {
-    if args.len() != 1 {
-        eprintln!("usage: monster run <file.mon>");
+    if args.is_empty() {
+        eprintln!("usage: monster run <file.mon> [-- args...]");
         return 2;
     }
-    run_temp_binary(&args[0], false)
+    let extra = if args.len() > 1 && args[1] == "--" {
+        &args[2..]
+    } else {
+        &args[1..]
+    };
+    run_temp_binary(&args[0], false, extra)
 }
 
 fn cmd_test(args: &[String]) -> i32 {
@@ -237,7 +242,7 @@ fn cmd_test(args: &[String]) -> i32 {
         eprintln!("usage: monster test <file.mon>");
         return 2;
     }
-    run_temp_binary(&args[0], true)
+    run_temp_binary(&args[0], true, &[])
 }
 
 fn cmd_fmt(args: &[String]) -> i32 {

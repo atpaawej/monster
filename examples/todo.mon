@@ -1,0 +1,297 @@
+type TodoText = distinct Str where len > 0
+
+type TodoId = distinct Int where it >= 1
+
+struct TodoItem {
+    done: Bool
+    text: TodoText
+}
+
+enum Cmd {
+    List
+    Add(text: TodoText)
+    Done(id: TodoId)
+    Undone(id: TodoId)
+    Remove(id: TodoId)
+    ClearDone
+    Help
+}
+
+error TodoErr {
+    InvalidUsage(msg: Str)
+    NotFound(id: TodoId)
+    Storage(msg: Str)
+}
+
+fn db_path() -> Str uses (Env) {
+    let custom = Env.get("MONSTER_TODO_FILE") ?? ""
+    if custom.len() > 0 {
+        return custom
+    }
+    let home = Env.get("HOME") ?? ""
+    if home.len() > 0 {
+        return Str.concat(home, "/.monster_todos.db")
+    }
+    return ".monster_todos.db"
+}
+
+fn load_todos(path: Str) -> List[TodoItem] ! TodoErr uses (Fs) {
+    if not Fs.exists(path) {
+        return []
+    }
+    let raw = Fs.read_to_str(path) catch err {
+        fail TodoErr.Storage(err)
+    }
+    let mut items: List[TodoItem] = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parts = trimmed.split("|")
+        let flag = parts[0] ?? "0"
+        let body_raw = parts[1] ?? ""
+        let valid_text = TodoText.parse(body_raw.trim()) catch _e {
+            continue
+        }
+        let is_done = flag == "1"
+        items.push(TodoItem { done: is_done, text: valid_text })
+    }
+    return items
+}
+
+fn save_todos(path: Str, items: List[TodoItem]) -> Unit ! TodoErr uses (Fs) {
+    let mut out = ""
+    for item in items {
+        let mark = if item.done {
+            "1"
+        } else {
+            "0"
+        }
+        let clean = item.text.value.replace("|", "/")
+        let row = Str.concat(mark, Str.concat("|", Str.concat(clean, "\n")))
+        out = Str.concat(out, row)
+    }
+    Fs.write_str(path, out) catch err {
+        fail TodoErr.Storage(err)
+    }
+    return
+}
+
+fn join_from(args: List[Str], start_idx: Int) -> Str {
+    let mut acc = ""
+    let mut i = start_idx
+    while i < args.len() {
+        let part = args[i] ?? ""
+        if acc.len() > 0 {
+            acc = Str.concat(acc, " ")
+        }
+        acc = Str.concat(acc, part)
+        i = i + 1
+    }
+    return acc
+}
+
+fn parse_id(raw: Str) -> TodoId ! TodoErr {
+    let n = Int.parse(raw) catch _e {
+        fail TodoErr.InvalidUsage(Str.concat("expected numeric todo id, got: ", raw))
+    }
+    let id = TodoId.parse(n) catch _e {
+        fail TodoErr.InvalidUsage("todo id must be >= 1")
+    }
+    return id
+}
+
+fn parse_cmd(args: List[Str]) -> Cmd ! TodoErr {
+    if args.len() == 0 {
+        return Cmd.List
+    }
+    let sub = args[0] ?? "list"
+    if sub == "list" or sub == "ls" {
+        return Cmd.List
+    }
+    if sub == "help" or sub == "-h" or sub == "--help" {
+        return Cmd.Help
+    }
+    if sub == "clear" {
+        return Cmd.ClearDone
+    }
+    if sub == "add" {
+        let joined = join_from(args, 1).trim()
+        let txt = TodoText.parse(joined) catch _e {
+            fail TodoErr.InvalidUsage("usage: todo add <task description>")
+        }
+        return Cmd.Add(txt)
+    }
+    if sub == "done" {
+        let raw_id = args[1] ?? ""
+        if raw_id.len() == 0 {
+            fail TodoErr.InvalidUsage("usage: todo done <id>")
+        }
+        let id = parse_id(raw_id)?
+        return Cmd.Done(id)
+    }
+    if sub == "undone" {
+        let raw_id = args[1] ?? ""
+        if raw_id.len() == 0 {
+            fail TodoErr.InvalidUsage("usage: todo undone <id>")
+        }
+        let id = parse_id(raw_id)?
+        return Cmd.Undone(id)
+    }
+    if sub == "rm" {
+        let raw_id = args[1] ?? ""
+        if raw_id.len() == 0 {
+            fail TodoErr.InvalidUsage("usage: todo rm <id>")
+        }
+        let id = parse_id(raw_id)?
+        return Cmd.Remove(id)
+    }
+    fail TodoErr.InvalidUsage(Str.concat("unknown command: ", sub))
+}
+
+fn print_help() uses (Io) {
+    Io.println("todo (built with Monster)")
+    Io.println("USAGE:")
+    Io.println("  todo list                 List all todos")
+    Io.println("  todo add <text...>        Add a new todo")
+    Io.println("  todo done <id>            Mark todo #<id> as done")
+    Io.println("  todo undone <id>          Mark todo #<id> as not done")
+    Io.println("  todo rm <id>              Remove todo #<id>")
+    Io.println("  todo clear                Remove all completed todos")
+    Io.println("  todo help                 Show this help")
+}
+
+fn print_list(items: List[TodoItem]) uses (Io) {
+    if items.len() == 0 {
+        Io.println("No todos yet. Try: todo add \"Ship Monster CLI\"")
+        return
+    }
+    let mut done_count = 0
+    let mut idx = 0
+    for item in items {
+        idx = idx + 1
+        let box_str = if item.done {
+            "[x] "
+        } else {
+            "[ ] "
+        }
+        if item.done {
+            done_count = done_count + 1
+        }
+        let line = Str.concat(Int.to_str(idx), Str.concat(". ", Str.concat(box_str, item.text.value)))
+        Io.println(line)
+    }
+    let summary = Str.concat(Int.to_str(done_count), Str.concat("/", Str.concat(Int.to_str(items.len()), " completed")))
+    Io.println(summary)
+}
+
+fn execute_cmd(cmd: Cmd, path: Str) -> Unit ! TodoErr uses (Io, Fs) {
+    match cmd {
+        Cmd.Help => {
+            print_help()
+        }
+        Cmd.List => {
+            let items = load_todos(path)?
+            print_list(items)
+        }
+        Cmd.Add(text) => {
+            let mut items = load_todos(path)?
+            items.push(TodoItem { done: false, text: text })
+            save_todos(path, items)?
+            Io.println(Str.concat("Added #", Str.concat(Int.to_str(items.len()), Str.concat(": ", text.value))))
+        }
+        Cmd.Done(id) => {
+            let items = load_todos(path)?
+            let target = id.value - 1
+            if target < 0 or target >= items.len() {
+                fail TodoErr.NotFound(id)
+            }
+            let mut updated: List[TodoItem] = []
+            let mut i = 0
+            for item in items {
+                if i == target {
+                    updated.push(TodoItem { done: true, text: item.text })
+                } else {
+                    updated.push(item)
+                }
+                i = i + 1
+            }
+            save_todos(path, updated)?
+            Io.println(Str.concat("Marked done: #", Int.to_str(id.value)))
+        }
+        Cmd.Undone(id) => {
+            let items = load_todos(path)?
+            let target = id.value - 1
+            if target < 0 or target >= items.len() {
+                fail TodoErr.NotFound(id)
+            }
+            let mut updated: List[TodoItem] = []
+            let mut i = 0
+            for item in items {
+                if i == target {
+                    updated.push(TodoItem { done: false, text: item.text })
+                } else {
+                    updated.push(item)
+                }
+                i = i + 1
+            }
+            save_todos(path, updated)?
+            Io.println(Str.concat("Marked not done: #", Int.to_str(id.value)))
+        }
+        Cmd.Remove(id) => {
+            let items = load_todos(path)?
+            let target = id.value - 1
+            if target < 0 or target >= items.len() {
+                fail TodoErr.NotFound(id)
+            }
+            let mut updated: List[TodoItem] = []
+            let mut i = 0
+            for item in items {
+                if i != target {
+                    updated.push(item)
+                }
+                i = i + 1
+            }
+            save_todos(path, updated)?
+            Io.println(Str.concat("Removed: #", Int.to_str(id.value)))
+        }
+        Cmd.ClearDone => {
+            let items = load_todos(path)?
+            let mut kept: List[TodoItem] = []
+            let mut removed = 0
+            for item in items {
+                if item.done {
+                    removed = removed + 1
+                } else {
+                    kept.push(item)
+                }
+            }
+            save_todos(path, kept)?
+            Io.println(Str.concat("Cleared ", Str.concat(Int.to_str(removed), " completed todo(s)")))
+        }
+    }
+    return
+}
+
+fn main() -> Unit ! TodoErr uses (Io, Env, Fs) {
+    let args = Env.args()
+    let cmd = parse_cmd(args) catch err {
+        match err {
+            TodoErr.InvalidUsage(msg) => {
+                Io.eprintln(Str.concat("error: ", msg))
+                fail err
+            }
+            TodoErr.NotFound(_id) => {
+                fail err
+            }
+            TodoErr.Storage(msg) => {
+                Io.eprintln(Str.concat("storage error: ", msg))
+                fail err
+            }
+        }
+    }
+    let path = db_path()
+    execute_cmd(cmd, path)?
+    return
+}
