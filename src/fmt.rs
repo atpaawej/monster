@@ -53,16 +53,63 @@ fn push_indent(out: &mut String, level: usize) {
 
 fn fmt_item(item: &Item, out: &mut String) {
     match item {
+        Item::Import(imp) => fmt_import(imp, out),
         Item::TypeAlias(t) => fmt_type_alias(t, out),
         Item::Struct(s) => fmt_struct(s, out),
         Item::Enum(e) => fmt_enum(e, out),
         Item::ErrorDecl(e) => fmt_error_decl(e, out),
-        Item::Fn(f) => fmt_fn(f, out),
+        Item::Trait(t) => fmt_trait(t, out),
+        Item::Impl(imp) => fmt_impl(imp, out),
+        Item::Fn(f) => fmt_fn_with_indent(f, 0, out),
         Item::Test(t) => fmt_test(t, out),
     }
 }
 
+fn fmt_import(imp: &ImportDecl, out: &mut String) {
+    out.push_str("import ");
+    fmt_string_lit(&imp.path, out);
+    if let Some(alias) = &imp.alias {
+        out.push_str(" as ");
+        out.push_str(alias);
+    }
+}
+
+fn fmt_type_params(params: &[TypeParam], out: &mut String) {
+    if params.is_empty() {
+        return;
+    }
+    out.push('[');
+    for (i, tp) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&tp.name);
+        if let Some(bound) = &tp.bound {
+            out.push_str(": ");
+            out.push_str(bound);
+        }
+    }
+    out.push(']');
+}
+
+fn fmt_type_args(args: &[TypeExpr], out: &mut String) {
+    if args.is_empty() {
+        return;
+    }
+    out.push('[');
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        fmt_type_expr(arg, out);
+    }
+    out.push(']');
+}
+
 fn fmt_type_alias(t: &TypeAliasDecl, out: &mut String) {
+    if t.is_pub {
+        out.push_str("pub ");
+    }
     out.push_str("type ");
     out.push_str(&t.name);
     out.push_str(" = ");
@@ -100,7 +147,13 @@ fn fmt_refinement(r: &Refinement, out: &mut String) {
 }
 
 fn fmt_struct(s: &StructDecl, out: &mut String) {
-    let _ = write!(out, "struct {} {{", s.name);
+    if s.is_pub {
+        out.push_str("pub ");
+    }
+    out.push_str("struct ");
+    out.push_str(&s.name);
+    fmt_type_params(&s.type_params, out);
+    out.push_str(" {");
     if s.fields.is_empty() {
         out.push('}');
         return;
@@ -117,15 +170,27 @@ fn fmt_struct(s: &StructDecl, out: &mut String) {
 }
 
 fn fmt_enum(e: &EnumDecl, out: &mut String) {
-    fmt_variants("enum", &e.name, &e.variants, out);
+    fmt_variants(e.is_pub, "enum", &e.name, &e.type_params, &e.variants, out);
 }
 
 fn fmt_error_decl(e: &ErrorDecl, out: &mut String) {
-    fmt_variants("error", &e.name, &e.variants, out);
+    fmt_variants(e.is_pub, "error", &e.name, &[], &e.variants, out);
 }
 
-fn fmt_variants(kw: &str, name: &str, variants: &[Variant], out: &mut String) {
-    let _ = write!(out, "{} {} {{", kw, name);
+fn fmt_variants(
+    is_pub: bool,
+    kw: &str,
+    name: &str,
+    type_params: &[TypeParam],
+    variants: &[Variant],
+    out: &mut String,
+) {
+    if is_pub {
+        out.push_str("pub ");
+    }
+    let _ = write!(out, "{} {}", kw, name);
+    fmt_type_params(type_params, out);
+    out.push_str(" {");
     if variants.is_empty() {
         out.push('}');
         return;
@@ -158,29 +223,94 @@ fn fmt_variants(kw: &str, name: &str, variants: &[Variant], out: &mut String) {
     out.push('}');
 }
 
-fn fmt_fn(f: &FnDecl, out: &mut String) {
-    let _ = write!(out, "fn {}(", f.name);
-    for (i, p) in f.params.iter().enumerate() {
+fn fmt_trait(t: &TraitDecl, out: &mut String) {
+    if t.is_pub {
+        out.push_str("pub ");
+    }
+    let _ = write!(out, "trait {} {{", t.name);
+    if t.methods.is_empty() {
+        out.push('}');
+        return;
+    }
+    out.push('\n');
+    for m in &t.methods {
+        push_indent(out, 1);
+        let _ = write!(out, "fn {}(", m.name);
+        fmt_params(&m.params, out);
+        out.push(')');
+        fmt_sig_tail(&m.ret_type, &m.err_type, &m.uses, out);
+        out.push('\n');
+    }
+    out.push('}');
+}
+
+fn fmt_impl(imp: &ImplDecl, out: &mut String) {
+    out.push_str("impl");
+    fmt_type_params(&imp.type_params, out);
+    out.push(' ');
+    if let Some(trait_name) = &imp.trait_name {
+        out.push_str(trait_name);
+        out.push_str(" for ");
+    }
+    fmt_type_expr(&imp.target, out);
+    out.push_str(" {");
+    if imp.methods.is_empty() {
+        out.push('}');
+        return;
+    }
+    out.push('\n');
+    for (i, m) in imp.methods.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        push_indent(out, 1);
+        fmt_fn_with_indent(m, 1, out);
+        out.push('\n');
+    }
+    out.push('}');
+}
+
+fn fmt_params(params: &[Param], out: &mut String) {
+    for (i, p) in params.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&p.name);
-        out.push_str(": ");
-        fmt_type_expr(&p.ty, out);
+        if p.name == "self"
+            && matches!(&p.ty, TypeExpr::Named { name, args, .. } if name == "Self" && args.is_empty())
+        {
+            if p.is_mut {
+                out.push_str("mut self");
+            } else {
+                out.push_str("self");
+            }
+        } else {
+            if p.is_mut {
+                out.push_str("mut ");
+            }
+            out.push_str(&p.name);
+            out.push_str(": ");
+            fmt_type_expr(&p.ty, out);
+        }
     }
-    out.push(')');
+}
 
-    if let Some(ret) = &f.ret_type {
+fn fmt_sig_tail(
+    ret_type: &Option<TypeExpr>,
+    err_type: &Option<TypeExpr>,
+    uses: &[String],
+    out: &mut String,
+) {
+    if let Some(ret) = ret_type {
         out.push_str(" -> ");
         fmt_type_expr(ret, out);
     }
-    if let Some(err) = &f.err_type {
+    if let Some(err) = err_type {
         out.push_str(" ! ");
         fmt_type_expr(err, out);
     }
-    if !f.uses.is_empty() {
+    if !uses.is_empty() {
         out.push_str(" uses (");
-        for (i, cap) in f.uses.iter().enumerate() {
+        for (i, cap) in uses.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -188,26 +318,41 @@ fn fmt_fn(f: &FnDecl, out: &mut String) {
         }
         out.push(')');
     }
+}
+
+fn fmt_fn_with_indent(f: &FnDecl, indent: usize, out: &mut String) {
+    if f.is_pub {
+        out.push_str("pub ");
+    }
+    out.push_str("fn ");
+    out.push_str(&f.name);
+    fmt_type_params(&f.type_params, out);
+    out.push('(');
+    fmt_params(&f.params, out);
+    out.push(')');
+
+    fmt_sig_tail(&f.ret_type, &f.err_type, &f.uses, out);
 
     if !f.requires.is_empty() || !f.ensures.is_empty() {
         out.push('\n');
         for req in &f.requires {
-            push_indent(out, 1);
+            push_indent(out, indent + 1);
             out.push_str("requires ");
-            fmt_expr(req, PREC_LOWEST, 1, true, out);
+            fmt_expr(req, PREC_LOWEST, indent + 1, true, out);
             out.push('\n');
         }
         for ens in &f.ensures {
-            push_indent(out, 1);
+            push_indent(out, indent + 1);
             out.push_str("ensures ");
-            fmt_expr(ens, PREC_LOWEST, 1, true, out);
+            fmt_expr(ens, PREC_LOWEST, indent + 1, true, out);
             out.push('\n');
         }
+        push_indent(out, indent);
     } else {
         out.push(' ');
     }
 
-    fmt_block(&f.body, 0, out);
+    fmt_block(&f.body, indent, out);
 }
 
 fn fmt_test(t: &TestDecl, out: &mut String) {
@@ -222,16 +367,7 @@ fn fmt_type_expr(ty: &TypeExpr, out: &mut String) {
         TypeExpr::Unit(_) => out.push_str("Unit"),
         TypeExpr::Named { name, args, .. } => {
             out.push_str(name);
-            if !args.is_empty() {
-                out.push('[');
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    fmt_type_expr(arg, out);
-                }
-                out.push(']');
-            }
+            fmt_type_args(args, out);
         }
     }
 }
@@ -330,6 +466,8 @@ fn fmt_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
 fn expr_prec(kind: &ExprKind) -> u8 {
     match kind {
         ExprKind::With { .. }
+        | ExprKind::Scope { .. }
+        | ExprKind::Spawn { .. }
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
         | ExprKind::Block(_) => PREC_LOWEST,
@@ -415,8 +553,13 @@ fn fmt_expr_inner(
             }
             out.push(']');
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            type_args,
+            fields,
+        } => {
             out.push_str(name);
+            fmt_type_args(type_args, out);
             out.push(' ');
             if fields.is_empty() {
                 out.push_str("{}");
@@ -467,8 +610,13 @@ fn fmt_expr_inner(
             fmt_expr(index, PREC_LOWEST, indent, false, out);
             out.push(']');
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             fmt_expr(callee, PREC_POSTFIX, indent, no_struct_lit, out);
+            fmt_type_args(type_args, out);
             out.push('(');
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
@@ -583,6 +731,14 @@ fn fmt_expr_inner(
             }
             out.push(' ');
             fmt_block(body, indent, out);
+        }
+        ExprKind::Scope { body } => {
+            out.push_str("scope ");
+            fmt_block(body, indent, out);
+        }
+        ExprKind::Spawn { expr } => {
+            out.push_str("spawn ");
+            fmt_expr(expr, PREC_LOWEST, indent, no_struct_lit, out);
         }
         ExprKind::Block(blk) => {
             fmt_block(blk, indent, out);
@@ -746,5 +902,62 @@ test "sample"{let p=Port(8080)}
         assert!(formatted.contains("if (Box { val: 1 }) == (Box { val: 1 }) {"));
         let reformatted = format_source(&formatted).unwrap();
         assert_eq!(formatted, reformatted);
+    }
+
+    #[test]
+    fn fmt_v02_features_idempotent() {
+        let input = r#"import "a.mon"
+import "b/c.mon" as bc
+pub type Id=distinct Str where len>0
+pub struct Box[T:Display]{value:T}
+pub enum Either[A,B]{Left(A),Right(B)}
+pub error MyErr{Fail(msg:Str)}
+pub trait Show{
+fn show(self)->Str uses(Io)
+fn bump(mut self,mut delta:Int)->Int!MyErr
+}
+impl[T:Display] Show for Box[T]{
+fn show(self)->Str uses(Io){
+return "box"
+}
+fn bump(mut self,mut delta:Int)->Int!MyErr
+requires delta>0
+{
+return delta
+}
+}
+pub fn run[T](raw:Str,xs:List[Int])->Int{
+let u=Json.decode[Box[Int]](raw)
+let b=Box[Int]{value:1}
+let x=identity[Int](xs[0]??0)
+let r=scope{
+let t=spawn identity[Int](1)
+let v=(spawn identity[Int](2)).join()
+t.join()+v
+}
+return r+x
+}
+"#;
+        let formatted = format_source(input).expect("v0.2 format_source should succeed");
+        let reformatted = format_source(&formatted).expect("v0.2 reformat should succeed");
+        assert_eq!(formatted, reformatted, "v0.2 formatting must be idempotent");
+        assert!(formatted.contains("import \"a.mon\""));
+        assert!(formatted.contains("import \"b/c.mon\" as bc"));
+        assert!(formatted.contains("pub type Id = distinct Str where len > 0"));
+        assert!(formatted.contains("pub struct Box[T: Display] {"));
+        assert!(formatted.contains("pub enum Either[A, B] {"));
+        assert!(formatted.contains("pub error MyErr {"));
+        assert!(formatted.contains("pub trait Show {"));
+        assert!(formatted.contains("    fn show(self) -> Str uses (Io)"));
+        assert!(formatted.contains("    fn bump(mut self, mut delta: Int) -> Int ! MyErr"));
+        assert!(formatted.contains("impl[T: Display] Show for Box[T] {"));
+        assert!(formatted.contains("        requires delta > 0\n    {"));
+        assert!(formatted.contains("pub fn run[T](raw: Str, xs: List[Int]) -> Int {"));
+        assert!(formatted.contains("    let u = Json.decode[Box[Int]](raw)"));
+        assert!(formatted.contains("    let b = Box[Int] { value: 1 }"));
+        assert!(formatted.contains("    let x = identity[Int](xs[0] ?? 0)"));
+        assert!(formatted.contains("    let r = scope {"));
+        assert!(formatted.contains("        let t = spawn identity[Int](1)"));
+        assert!(formatted.contains("        let v = (spawn identity[Int](2)).join()"));
     }
 }

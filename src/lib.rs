@@ -4,6 +4,8 @@ pub mod codegen;
 pub mod diag;
 pub mod fmt;
 pub mod lexer;
+pub mod lsp;
+pub mod module;
 pub mod parser;
 pub mod span;
 pub mod token;

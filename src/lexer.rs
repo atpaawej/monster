@@ -663,6 +663,12 @@ impl<'a> Lexer<'a> {
             "not" => TokenKind::Not,
             "as" => TokenKind::As,
             "import" => TokenKind::Import,
+            "pub" => TokenKind::Pub,
+            "impl" => TokenKind::Impl,
+            "trait" => TokenKind::Trait,
+            "self" => TokenKind::SelfKw,
+            "scope" => TokenKind::Scope,
+            "spawn" => TokenKind::Spawn,
             _ => TokenKind::Ident(text.to_string()),
         };
         self.make_token(kind, start_pos, start_line, start_col)
@@ -689,7 +695,7 @@ mod tests {
     #[test]
     fn lex_keywords_and_idents() {
         let k = kinds(
-            "fn let mut type distinct where struct enum error if else match for in while loop break continue return fail catch uses with test requires ensures true false and or not as import foo _ _bar1",
+            "fn let mut type distinct where struct enum error if else match for in while loop break continue return fail catch uses with test requires ensures true false and or not as import pub impl trait self scope spawn Self foo _ _bar1",
         );
         assert_eq!(
             k,
@@ -727,6 +733,13 @@ mod tests {
                 TokenKind::Not,
                 TokenKind::As,
                 TokenKind::Import,
+                TokenKind::Pub,
+                TokenKind::Impl,
+                TokenKind::Trait,
+                TokenKind::SelfKw,
+                TokenKind::Scope,
+                TokenKind::Spawn,
+                TokenKind::Ident("Self".into()),
                 TokenKind::Ident("foo".into()),
                 TokenKind::Ident("_".into()),
                 TokenKind::Ident("_bar1".into()),

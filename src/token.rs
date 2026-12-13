@@ -42,6 +42,12 @@ pub enum TokenKind {
     Not,
     As,
     Import,
+    Pub,
+    Impl,
+    Trait,
+    SelfKw,
+    Scope,
+    Spawn,
 
     // Delimiters & Punctuation
     LParen,

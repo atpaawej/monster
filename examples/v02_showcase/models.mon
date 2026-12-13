@@ -1,0 +1,40 @@
+pub type ServiceName = distinct Str where len > 0
+pub type Port = distinct Int where 1..=65535
+
+pub trait Describable {
+    fn describe(self) -> Str
+}
+
+pub struct Endpoint {
+    pub_name: ServiceName
+    port: Port
+    healthy: Bool
+}
+
+impl Endpoint {
+    pub fn make(name: ServiceName, port: Port, healthy: Bool) -> Endpoint {
+        return Endpoint { pub_name: name, port: port, healthy: healthy }
+    }
+
+    pub fn mark_down(mut self) {
+        self.healthy = false
+    }
+}
+
+impl Describable for Endpoint {
+    fn describe(self) -> Str {
+        let state = if self.healthy { "UP" } else { "DOWN" }
+        return Str.concat(
+            self.pub_name.value,
+            Str.concat(":", Str.concat(Int.to_str(self.port.value), Str.concat(" [", Str.concat(state, "]"))))
+        )
+    }
+}
+
+pub struct Boxed[T] {
+    item: T
+}
+
+pub fn format_item[T: Describable](val: T) -> Str {
+    return val.describe()
+}

@@ -1,19 +1,21 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, Block, CapOverride, EnumDecl, ErrorDecl, Expr, ExprKind, FnDecl, ForIter, Item,
-    MatchArm, Pattern, Program, RefineTarget, Refinement, Stmt, StructDecl, TestDecl,
-    TypeAliasDecl, TypeExpr, UnaryOp, Variant,
+    BinOp, Block, CapOverride, EnumDecl, ErrorDecl, Expr, ExprKind, FnDecl, ForIter, ImplDecl,
+    Item, MatchArm, Param, Pattern, Program, RefineTarget, Refinement, Stmt, StructDecl,
+    TestDecl, TraitDecl, TypeAliasDecl, TypeExpr, TypeParam, UnaryOp, Variant,
 };
 use crate::diag::{Diagnostic, DiagnosticBag};
 use crate::span::Span;
 use crate::types::{
-    CheckedProgram, EnumInfo, FnSig, StructInfo, Type, TypeAliasInfo, VariantInfo,
+    CheckedProgram, EnumInfo, FnSig, SelfMode, StructInfo, TraitInfo, Type, TypeAliasInfo,
+    VariantInfo,
 };
 
 const VALID_CAPS: &[&str] = &["Io", "Clock", "Env", "Rand", "Net", "Fs"];
 const BUILTIN_TYPES: &[&str] = &[
-    "Int", "Float", "Bool", "Str", "Unit", "List", "Option", "Result",
+    "Int", "Int32", "Byte", "Float", "Bool", "Str", "Unit", "List", "Map", "Set", "Option",
+    "Result", "Task",
 ];
 const BUILTIN_FNS: &[&str] = &["assert", "assert_eq"];
 
@@ -32,11 +34,18 @@ struct VarInfo {
     span: Span,
     is_param: bool,
     suppress_unused: bool,
+    scope_depth: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct StmtOutcome {
     diverges: bool,
+}
+
+struct PendingBoundCheck {
+    type_params: Vec<(String, Option<String>)>,
+    type_args: Vec<Type>,
+    span: Span,
 }
 
 struct Checker {
@@ -51,11 +60,21 @@ struct Checker {
     in_test: bool,
     in_contract: bool,
     loop_depth: usize,
+    scope_depths: Vec<usize>,
+    active_type_params: HashMap<String, Option<String>>,
+    current_self_type: Option<Type>,
+    pending_bound_checks: Vec<PendingBoundCheck>,
     raw_type_aliases: HashMap<String, TypeAliasDecl>,
     raw_structs: HashMap<String, StructDecl>,
     raw_enums: HashMap<String, EnumDecl>,
     raw_errors: HashMap<String, ErrorDecl>,
+    raw_traits: HashMap<String, TraitDecl>,
+    raw_impls: Vec<ImplDecl>,
     raw_fns: HashMap<String, FnDecl>,
+    /// Keyed by `(TypeName, MethodName)`: `(impl_type_params, impl_target_type)`
+    method_impl_info: HashMap<(String, String), (Vec<(String, Option<String>)>, Type)>,
+    /// Keyed by `(TypeName, TraitName)`: impl-level type params for conditional trait impls
+    trait_impl_bounds: HashMap<(String, String), Vec<(String, Option<String>)>>,
 }
 
 impl Checker {
@@ -67,9 +86,15 @@ impl Checker {
                 structs: HashMap::new(),
                 enums: HashMap::new(),
                 errors: HashMap::new(),
+                traits: HashMap::new(),
+                trait_impls: HashSet::new(),
+                methods: HashMap::new(),
                 functions: HashMap::new(),
                 node_types: HashMap::new(),
                 node_errors: HashMap::new(),
+                generic_calls: HashMap::new(),
+                method_targets: HashMap::new(),
+                json_types: BTreeSet::new(),
             },
             diags: DiagnosticBag::new(),
             scopes: Vec::new(),
@@ -81,11 +106,19 @@ impl Checker {
             in_test: false,
             in_contract: false,
             loop_depth: 0,
+            scope_depths: Vec::new(),
+            active_type_params: HashMap::new(),
+            current_self_type: None,
+            pending_bound_checks: Vec::new(),
             raw_type_aliases: HashMap::new(),
             raw_structs: HashMap::new(),
             raw_enums: HashMap::new(),
             raw_errors: HashMap::new(),
+            raw_traits: HashMap::new(),
+            raw_impls: Vec::new(),
             raw_fns: HashMap::new(),
+            method_impl_info: HashMap::new(),
+            trait_impl_bounds: HashMap::new(),
         }
     }
 
@@ -103,6 +136,16 @@ impl Checker {
             .insert(Self::span_key(span), err_ty.clone());
     }
 
+    fn record_generic_call(&mut self, span: Span, args: Vec<Type>) {
+        self.checked.generic_calls.insert(Self::span_key(span), args);
+    }
+
+    fn record_method_target(&mut self, span: Span, type_name: &str, method: &str) {
+        self.checked
+            .method_targets
+            .insert(Self::span_key(span), (type_name.to_string(), method.to_string()));
+    }
+
     // -------------------------------------------------------------------------
     // Pass 1: Symbol Collection & Type Resolution
     // -------------------------------------------------------------------------
@@ -112,6 +155,7 @@ impl Checker {
 
         for item in &program.items {
             match item {
+                Item::Import(_) => {}
                 Item::TypeAlias(decl) => {
                     if self.check_dup_type(&decl.name, decl.span, &mut declared_types) {
                         self.raw_type_aliases.insert(decl.name.clone(), decl.clone());
@@ -131,6 +175,14 @@ impl Checker {
                     if self.check_dup_type(&decl.name, decl.span, &mut declared_types) {
                         self.raw_errors.insert(decl.name.clone(), decl.clone());
                     }
+                }
+                Item::Trait(decl) => {
+                    if self.check_dup_type(&decl.name, decl.span, &mut declared_types) {
+                        self.raw_traits.insert(decl.name.clone(), decl.clone());
+                    }
+                }
+                Item::Impl(decl) => {
+                    self.raw_impls.push(decl.clone());
                 }
                 Item::Fn(decl) => {
                     if BUILTIN_FNS.contains(&decl.name.as_str()) {
@@ -162,15 +214,21 @@ impl Checker {
         }
 
         // Resolve type aliases (with cycle detection)
-        let alias_names: Vec<String> = self.raw_type_aliases.keys().cloned().collect();
+        let mut alias_names: Vec<String> = self.raw_type_aliases.keys().cloned().collect();
+        alias_names.sort();
         let mut visiting = HashSet::new();
         for name in alias_names {
             self.resolve_type_alias(&name, &mut visiting);
         }
 
         // Resolve structs
-        let struct_list: Vec<StructDecl> = self.raw_structs.values().cloned().collect();
-        for decl in struct_list {
+        let mut struct_names: Vec<String> = self.raw_structs.keys().cloned().collect();
+        struct_names.sort();
+        for sname in struct_names {
+            let decl = self.raw_structs.get(&sname).unwrap().clone();
+            let type_params = self.resolve_type_params(&decl.type_params);
+            self.set_active_type_params(&type_params);
+
             let mut seen_fields = HashSet::new();
             let mut fields = Vec::with_capacity(decl.fields.len());
             for f in &decl.fields {
@@ -189,93 +247,551 @@ impl Checker {
                 let ty = self.resolve_type_expr(&f.ty);
                 fields.push((f.name.clone(), ty));
             }
+            self.active_type_params.clear();
             self.checked.structs.insert(
                 decl.name.clone(),
                 StructInfo {
                     name: decl.name,
+                    type_params,
                     fields,
                 },
             );
         }
 
         // Resolve enums
-        let enum_list: Vec<EnumDecl> = self.raw_enums.values().cloned().collect();
-        for decl in enum_list {
+        let mut enum_names: Vec<String> = self.raw_enums.keys().cloned().collect();
+        enum_names.sort();
+        for ename in enum_names {
+            let decl = self.raw_enums.get(&ename).unwrap().clone();
+            let type_params = self.resolve_type_params(&decl.type_params);
+            self.set_active_type_params(&type_params);
             let variants = self.resolve_variants(&decl.name, "enum", &decl.variants);
+            self.active_type_params.clear();
             self.checked.enums.insert(
                 decl.name.clone(),
                 EnumInfo {
                     name: decl.name,
+                    type_params,
                     variants,
                 },
             );
         }
 
         // Resolve errors
-        let error_list: Vec<ErrorDecl> = self.raw_errors.values().cloned().collect();
-        for decl in error_list {
+        let mut error_names: Vec<String> = self.raw_errors.keys().cloned().collect();
+        error_names.sort();
+        for err_name in error_names {
+            let decl = self.raw_errors.get(&err_name).unwrap().clone();
             let variants = self.resolve_variants(&decl.name, "error", &decl.variants);
             self.checked.errors.insert(
                 decl.name.clone(),
                 EnumInfo {
                     name: decl.name,
+                    type_params: Vec::new(),
                     variants,
                 },
             );
         }
 
-        // Resolve function signatures
-        let fn_list: Vec<FnDecl> = self.raw_fns.values().cloned().collect();
-        for decl in fn_list {
-            let mut seen_params = HashSet::new();
-            let mut params = Vec::with_capacity(decl.params.len());
-            for p in &decl.params {
-                if !seen_params.insert(p.name.clone()) {
+        // Resolve traits
+        let mut trait_names: Vec<String> = self.raw_traits.keys().cloned().collect();
+        trait_names.sort();
+        for tname in trait_names {
+            let decl = self.raw_traits.get(&tname).unwrap().clone();
+            self.current_self_type = Some(Type::TypeParam("Self".into()));
+            let mut seen_methods = HashSet::new();
+            let mut methods = Vec::with_capacity(decl.methods.len());
+            for tm in &decl.methods {
+                if !seen_methods.insert(tm.name.clone()) {
                     self.diags.push(
                         Diagnostic::error(
                             "E0101",
                             "duplicate-symbol",
-                            p.span,
-                            format!("duplicate parameter `{}` in function `{}`", p.name, decl.name),
+                            tm.span,
+                            format!("duplicate method `{}` in trait `{}`", tm.name, decl.name),
                         )
-                        .with_hint("each parameter must have a unique name"),
+                        .with_hint("each trait method must have a unique name"),
                     );
                     continue;
                 }
-                let ty = self.resolve_type_expr(&p.ty);
-                params.push((p.name.clone(), ty));
+                let sig = self.resolve_fn_sig(
+                    &tm.name,
+                    Vec::new(),
+                    &tm.params,
+                    &tm.ret_type,
+                    &tm.err_type,
+                    &tm.uses,
+                    tm.span,
+                    true,
+                );
+                methods.push(sig);
             }
-            let ret = match &decl.ret_type {
-                Some(te) => self.resolve_type_expr(te),
-                None => Type::Unit,
-            };
-            let err = decl.err_type.as_ref().map(|te| self.resolve_type_expr(te));
-            let mut uses = BTreeSet::new();
-            for cap in &decl.uses {
-                if !VALID_CAPS.contains(&cap.as_str()) {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0401",
-                            "invalid-capability",
-                            decl.span,
-                            format!("unknown capability `{}` in function `{}`", cap, decl.name),
-                        )
-                        .with_hint(format!("valid capabilities are: {}", VALID_CAPS.join(", "))),
-                    );
-                } else {
-                    uses.insert(cap.clone());
-                }
-            }
-            self.checked.functions.insert(
+            self.current_self_type = None;
+            self.checked.traits.insert(
                 decl.name.clone(),
-                FnSig {
+                TraitInfo {
                     name: decl.name,
-                    params,
-                    ret,
-                    err,
-                    uses,
+                    methods,
                 },
             );
+        }
+
+        // Resolve impls
+        let impl_list = self.raw_impls.clone();
+        for decl in impl_list {
+            self.resolve_impl_decl(&decl);
+        }
+
+        // Resolve function signatures
+        let mut fn_names: Vec<String> = self.raw_fns.keys().cloned().collect();
+        fn_names.sort();
+        for fname in fn_names {
+            let decl = self.raw_fns.get(&fname).unwrap().clone();
+            let fn_tps = self.resolve_type_params(&decl.type_params);
+            self.set_active_type_params(&fn_tps);
+            let sig = self.resolve_fn_sig(
+                &decl.name,
+                fn_tps,
+                &decl.params,
+                &decl.ret_type,
+                &decl.err_type,
+                &decl.uses,
+                decl.span,
+                false,
+            );
+            self.active_type_params.clear();
+            self.checked.functions.insert(decl.name, sig);
+        }
+
+        // Now that all trait_impls are collected, run all deferred trait-bound checks
+        self.flush_bound_checks();
+    }
+
+    fn resolve_type_params(&mut self, tps: &[TypeParam]) -> Vec<(String, Option<String>)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(tps.len());
+        for tp in tps {
+            if !seen.insert(tp.name.clone()) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0101",
+                        "duplicate-symbol",
+                        tp.span,
+                        format!("duplicate type parameter `{}`", tp.name),
+                    )
+                    .with_hint("each type parameter must have a unique name"),
+                );
+                continue;
+            }
+            if let Some(bound) = &tp.bound {
+                if !self.raw_traits.contains_key(bound) && !self.checked.traits.contains_key(bound) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0102",
+                            "undefined-trait",
+                            tp.span,
+                            format!("unknown trait bound `{}` on type parameter `{}`", bound, tp.name),
+                        )
+                        .with_hint("declare the trait before using it as a bound"),
+                    );
+                }
+            }
+            out.push((tp.name.clone(), tp.bound.clone()));
+        }
+        out
+    }
+
+    fn set_active_type_params(&mut self, tps: &[(String, Option<String>)]) {
+        self.active_type_params.clear();
+        for (name, bound) in tps {
+            self.active_type_params.insert(name.clone(), bound.clone());
+        }
+    }
+
+    fn resolve_fn_sig(
+        &mut self,
+        fn_name: &str,
+        type_params: Vec<(String, Option<String>)>,
+        raw_params: &[Param],
+        ret_type: &Option<TypeExpr>,
+        err_type: &Option<TypeExpr>,
+        raw_uses: &[String],
+        span: Span,
+        allow_self: bool,
+    ) -> FnSig {
+        let mut self_mode = None;
+        let mut param_start = 0;
+
+        if let Some(first) = raw_params.first() {
+            if first.name == "self" {
+                if allow_self {
+                    self_mode = Some(if first.is_mut {
+                        SelfMode::Mut
+                    } else {
+                        SelfMode::Borrow
+                    });
+                    param_start = 1;
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "invalid-self",
+                        first.span,
+                        "`self` parameter is only valid in `impl` or `trait` methods",
+                    ));
+                    param_start = 1;
+                }
+            }
+        }
+
+        let mut seen_params = HashSet::new();
+        let mut params = Vec::with_capacity(raw_params.len().saturating_sub(param_start));
+        for p in &raw_params[param_start..] {
+            if p.name == "self" {
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "invalid-self",
+                    p.span,
+                    "`self` must be the first parameter of a method",
+                ));
+                continue;
+            }
+            if !seen_params.insert(p.name.clone()) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0101",
+                        "duplicate-symbol",
+                        p.span,
+                        format!("duplicate parameter `{}` in function `{}`", p.name, fn_name),
+                    )
+                    .with_hint("each parameter must have a unique name"),
+                );
+                continue;
+            }
+            let ty = self.resolve_type_expr(&p.ty);
+            params.push((p.name.clone(), ty));
+        }
+
+        let ret = match ret_type {
+            Some(te) => self.resolve_type_expr(te),
+            None => Type::Unit,
+        };
+        let err = err_type.as_ref().map(|te| self.resolve_type_expr(te));
+
+        let mut uses = BTreeSet::new();
+        for cap in raw_uses {
+            if !VALID_CAPS.contains(&cap.as_str()) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0401",
+                        "invalid-capability",
+                        span,
+                        format!("unknown capability `{}` in function `{}`", cap, fn_name),
+                    )
+                    .with_hint(format!("valid capabilities are: {}", VALID_CAPS.join(", "))),
+                );
+            } else {
+                uses.insert(cap.clone());
+            }
+        }
+
+        FnSig {
+            name: fn_name.to_string(),
+            type_params,
+            self_mode,
+            params,
+            ret,
+            err,
+            uses,
+        }
+    }
+
+    fn resolve_impl_decl(&mut self, decl: &ImplDecl) {
+        let impl_tps = self.resolve_type_params(&decl.type_params);
+        self.set_active_type_params(&impl_tps);
+        let target_ty = self.resolve_type_expr(&decl.target);
+
+        let Some(type_name) = Self::impl_target_name(&target_ty) else {
+            if target_ty != Type::Unknown {
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "invalid-impl-target",
+                    decl.target.span(),
+                    format!("cannot implement methods on type `{}`", target_ty.display_name()),
+                ));
+            }
+            self.active_type_params.clear();
+            return;
+        };
+
+        self.current_self_type = Some(target_ty.clone());
+        let mut impl_methods: HashMap<String, FnSig> = HashMap::new();
+
+        for m in &decl.methods {
+            let m_tps = self.resolve_type_params(&m.type_params);
+            for (tp_name, _) in &m_tps {
+                if self.active_type_params.contains_key(tp_name) {
+                    self.diags.push(Diagnostic::error(
+                        "E0101",
+                        "duplicate-symbol",
+                        m.span,
+                        format!(
+                            "type parameter `{}` in method `{}` shadows `impl` type parameter",
+                            tp_name, m.name
+                        ),
+                    ));
+                }
+            }
+            for (tp_name, bound) in &m_tps {
+                self.active_type_params.insert(tp_name.clone(), bound.clone());
+            }
+
+            let sig = self.resolve_fn_sig(
+                &m.name,
+                m_tps,
+                &m.params,
+                &m.ret_type,
+                &m.err_type,
+                &m.uses,
+                m.span,
+                true,
+            );
+
+            self.set_active_type_params(&impl_tps);
+
+            let key = (type_name.clone(), m.name.clone());
+            if self.checked.methods.contains_key(&key) {
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    "duplicate-symbol",
+                    m.span,
+                    format!("duplicate method `{}` for type `{}`", m.name, type_name),
+                ));
+            } else {
+                self.checked.methods.insert(key.clone(), sig.clone());
+                self.method_impl_info
+                    .insert(key, (impl_tps.clone(), target_ty.clone()));
+                impl_methods.insert(m.name.clone(), sig);
+            }
+        }
+
+        self.current_self_type = None;
+        self.active_type_params.clear();
+
+        if let Some(trait_name) = &decl.trait_name {
+            if let Some(trait_info) = self.checked.traits.get(trait_name).cloned() {
+                if self
+                    .checked
+                    .trait_impls
+                    .contains(&(type_name.clone(), trait_name.clone()))
+                {
+                    self.diags.push(Diagnostic::error(
+                        "E0101",
+                        "duplicate-trait-impl",
+                        decl.span,
+                        format!(
+                            "duplicate implementation of trait `{}` for `{}`",
+                            trait_name, type_name
+                        ),
+                    ));
+                } else {
+                    self.verify_trait_impl(
+                        &type_name,
+                        &target_ty,
+                        &trait_info,
+                        &impl_methods,
+                        decl.span,
+                        &decl.methods,
+                    );
+                    self.checked
+                        .trait_impls
+                        .insert((type_name.clone(), trait_name.clone()));
+                    if !impl_tps.is_empty() {
+                        self.trait_impl_bounds
+                            .insert((type_name, trait_name.clone()), impl_tps);
+                    }
+                }
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0102",
+                        "undefined-trait",
+                        decl.span,
+                        format!("unknown trait `{}` in `impl`", trait_name),
+                    )
+                    .with_hint("declare the trait before implementing it"),
+                );
+            }
+        }
+    }
+
+    fn verify_trait_impl(
+        &mut self,
+        type_name: &str,
+        target_ty: &Type,
+        trait_info: &TraitInfo,
+        impl_methods: &HashMap<String, FnSig>,
+        impl_span: Span,
+        raw_methods: &[FnDecl],
+    ) {
+        let mut self_subst = HashMap::new();
+        self_subst.insert("Self".to_string(), target_ty.clone());
+
+        for tm in &trait_info.methods {
+            let Some(im) = impl_methods.get(&tm.name) else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0103",
+                        "missing-trait-method",
+                        impl_span,
+                        format!(
+                            "type `{}` does not implement method `{}` required by trait `{}`",
+                            type_name, tm.name, trait_info.name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "add `fn {}(...)` to `impl {} for {}`",
+                        tm.name, trait_info.name, type_name
+                    )),
+                );
+                continue;
+            };
+
+            let m_span = raw_methods
+                .iter()
+                .find(|m| m.name == tm.name)
+                .map(|m| m.span)
+                .unwrap_or(impl_span);
+
+            if im.self_mode != tm.self_mode {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m_span,
+                    format!(
+                        "method `{}.{}` receiver mode does not match trait `{}`",
+                        type_name, tm.name, trait_info.name
+                    ),
+                ));
+            }
+
+            if im.params.len() != tm.params.len() {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m_span,
+                    format!(
+                        "method `{}.{}` has {} parameter(s), but trait `{}` requires {}",
+                        type_name,
+                        tm.name,
+                        im.params.len(),
+                        trait_info.name,
+                        tm.params.len()
+                    ),
+                ));
+            } else {
+                for (idx, ((_, ip), (_, tp))) in im.params.iter().zip(tm.params.iter()).enumerate() {
+                    let expected_p = Self::subst_type(tp, &self_subst);
+                    if !self.types_compatible(ip, &expected_p) {
+                        self.diags.push(Diagnostic::error(
+                            "E0103",
+                            "trait-method-mismatch",
+                            m_span,
+                            format!(
+                                "parameter {} of `{}.{}` has type `{}`, but trait `{}` requires `{}`",
+                                idx + 1,
+                                type_name,
+                                tm.name,
+                                ip.display_name(),
+                                trait_info.name,
+                                expected_p.display_name()
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let expected_ret = Self::subst_type(&tm.ret, &self_subst);
+            if !self.types_compatible(&im.ret, &expected_ret) {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m_span,
+                    format!(
+                        "method `{}.{}` returns `{}`, but trait `{}` requires `{}`",
+                        type_name,
+                        tm.name,
+                        im.ret.display_name(),
+                        trait_info.name,
+                        expected_ret.display_name()
+                    ),
+                ));
+            }
+
+            let expected_err = tm.err.as_ref().map(|e| Self::subst_type(e, &self_subst));
+            let err_matches = match (&im.err, &expected_err) {
+                (None, None) => true,
+                (Some(a), Some(b)) => self.types_compatible(a, b),
+                _ => false,
+            };
+            if !err_matches {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m_span,
+                    format!(
+                        "method `{}.{}` error type does not match trait `{}`",
+                        type_name, tm.name, trait_info.name
+                    ),
+                ));
+            }
+
+            if im.uses != tm.uses {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m_span,
+                    format!(
+                        "method `{}.{}` capability set `uses ({})` does not match trait `{}` `uses ({})`",
+                        type_name,
+                        tm.name,
+                        im.uses.iter().cloned().collect::<Vec<_>>().join(", "),
+                        trait_info.name,
+                        tm.uses.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+        }
+
+        for m in raw_methods {
+            if !trait_info.methods.iter().any(|tm| tm.name == m.name) {
+                self.diags.push(Diagnostic::error(
+                    "E0103",
+                    "trait-method-mismatch",
+                    m.span,
+                    format!(
+                        "method `{}` is not a member of trait `{}`",
+                        m.name, trait_info.name
+                    ),
+                ));
+            }
+        }
+    }
+
+    fn impl_target_name(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Struct(n)
+            | Type::GenericStruct(n, _)
+            | Type::Enum(n)
+            | Type::GenericEnum(n, _)
+            | Type::Distinct(n)
+            | Type::Error(n) => Some(n.clone()),
+            Type::Int => Some("Int".into()),
+            Type::Int32 => Some("Int32".into()),
+            Type::Byte => Some("Byte".into()),
+            Type::Float => Some("Float".into()),
+            Type::Bool => Some("Bool".into()),
+            Type::Str => Some("Str".into()),
+            _ => None,
         }
     }
 
@@ -346,7 +862,11 @@ impl Checker {
         out
     }
 
-    fn resolve_type_alias(&mut self, name: &str, visiting: &mut HashSet<String>) -> Option<TypeAliasInfo> {
+    fn resolve_type_alias(
+        &mut self,
+        name: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Option<TypeAliasInfo> {
         if let Some(info) = self.checked.type_aliases.get(name) {
             return Some(info.clone());
         }
@@ -367,7 +887,9 @@ impl Checker {
                 base: Type::Unknown,
                 refinement: decl.refinement.clone(),
             };
-            self.checked.type_aliases.insert(name.to_string(), info.clone());
+            self.checked
+                .type_aliases
+                .insert(name.to_string(), info.clone());
             return Some(info);
         }
 
@@ -384,73 +906,83 @@ impl Checker {
             base,
             refinement: decl.refinement.clone(),
         };
-        self.checked.type_aliases.insert(name.to_string(), info.clone());
+        self.checked
+            .type_aliases
+            .insert(name.to_string(), info.clone());
         Some(info)
     }
 
     fn validate_refinement(&mut self, alias_name: &str, base: &Type, refinement: &Refinement) {
         let root_base = self.resolve_base_including_alias(base);
         match refinement {
-            Refinement::Range { min, max, inclusive, span } => {
-                if root_base != Type::Int && root_base != Type::Unknown {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0204",
-                            "invalid-refinement",
-                            *span,
-                            format!(
-                                "range refinement on `{}` requires base type `Int`, found `{}`",
-                                alias_name,
-                                base.display_name()
-                            ),
+            Refinement::Range {
+                min,
+                max,
+                inclusive,
+                span,
+            } => {
+                if !matches!(
+                    root_base,
+                    Type::Int | Type::Int32 | Type::Byte | Type::Unknown
+                ) {
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "invalid-refinement",
+                        *span,
+                        format!(
+                            "range refinement on `{}` requires an integer base type (`Int`, `Int32`, or `Byte`), found `{}`",
+                            alias_name,
+                            base.display_name()
                         ),
-                    );
+                    ));
                 }
                 let empty = if *inclusive { min > max } else { min >= max };
                 if empty {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0301",
-                            "invalid-refinement",
-                            *span,
-                            format!("range refinement on `{}` is empty", alias_name),
-                        ),
-                    );
+                    self.diags.push(Diagnostic::error(
+                        "E0301",
+                        "invalid-refinement",
+                        *span,
+                        format!("range refinement on `{}` is empty", alias_name),
+                    ));
                 }
             }
-            Refinement::Predicate { target, op, span, .. } => {
+            Refinement::Predicate {
+                target, op, span, ..
+            } => {
                 match target {
                     RefineTarget::It => {
-                        if root_base != Type::Int && root_base != Type::Unknown {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    "E0204",
-                                    "invalid-refinement",
-                                    *span,
-                                    format!(
-                                        "`it` refinement on `{}` requires base type `Int`, found `{}`",
-                                        alias_name,
-                                        base.display_name()
-                                    ),
+                        if !matches!(
+                            root_base,
+                            Type::Int | Type::Int32 | Type::Byte | Type::Unknown
+                        ) {
+                            self.diags.push(Diagnostic::error(
+                                "E0204",
+                                "invalid-refinement",
+                                *span,
+                                format!(
+                                    "`it` refinement on `{}` requires an integer base type (`Int`, `Int32`, or `Byte`), found `{}`",
+                                    alias_name,
+                                    base.display_name()
                                 ),
-                            );
+                            ));
                         }
                     }
                     RefineTarget::Len => {
-                        let ok = matches!(root_base, Type::Str | Type::List(_) | Type::Unknown);
+                        let ok = matches!(
+                            root_base,
+                            Type::Str | Type::List(_) | Type::Map(_, _) | Type::Set(_) | Type::Unknown
+                        );
                         if !ok {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    "E0204",
-                                    "invalid-refinement",
-                                    *span,
-                                    format!(
-                                        "`len` refinement on `{}` requires `Str` or `List`, found `{}`",
-                                        alias_name,
-                                        base.display_name()
-                                    ),
+                            self.diags.push(Diagnostic::error(
+                                "E0204",
+                                "invalid-refinement",
+                                *span,
+                                format!(
+                                    "`len` refinement on `{}` requires `Str`, `List`, `Map`, or `Set`, found `{}`",
+                                    alias_name,
+                                    base.display_name()
                                 ),
-                            );
+                            ));
                         }
                     }
                 }
@@ -458,14 +990,12 @@ impl Checker {
                     op,
                     BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte
                 ) {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0204",
-                            "invalid-refinement",
-                            *span,
-                            "refinement predicate operator must be a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)",
-                        ),
-                    );
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "invalid-refinement",
+                        *span,
+                        "refinement predicate operator must be a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)",
+                    ));
                 }
             }
         }
@@ -488,9 +1018,25 @@ impl Checker {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
             TypeExpr::Named { name, args, span } => match name.as_str() {
+                "Self" if self.current_self_type.is_some() => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    self.current_self_type.clone().unwrap()
+                }
+                _ if self.active_type_params.contains_key(name) => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::TypeParam(name.clone())
+                }
                 "Int" => {
                     self.expect_type_arity(name, 0, args.len(), *span);
                     Type::Int
+                }
+                "Int32" => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::Int32
+                }
+                "Byte" => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::Byte
                 }
                 "Float" => {
                     self.expect_type_arity(name, 0, args.len(), *span);
@@ -516,6 +1062,23 @@ impl Checker {
                         Type::List(Box::new(Type::Unknown))
                     }
                 }
+                "Map" => {
+                    if self.expect_type_arity(name, 2, args.len(), *span) {
+                        let k = self.resolve_type_expr_with_visiting(&args[0], visiting);
+                        let v = self.resolve_type_expr_with_visiting(&args[1], visiting);
+                        Type::Map(Box::new(k), Box::new(v))
+                    } else {
+                        Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown))
+                    }
+                }
+                "Set" => {
+                    if self.expect_type_arity(name, 1, args.len(), *span) {
+                        let inner = self.resolve_type_expr_with_visiting(&args[0], visiting);
+                        Type::Set(Box::new(inner))
+                    } else {
+                        Type::Set(Box::new(Type::Unknown))
+                    }
+                }
                 "Option" => {
                     if self.expect_type_arity(name, 1, args.len(), *span) {
                         let inner = self.resolve_type_expr_with_visiting(&args[0], visiting);
@@ -533,9 +1096,17 @@ impl Checker {
                         Type::Result(Box::new(Type::Unknown), Box::new(Type::Unknown))
                     }
                 }
+                "Task" => {
+                    if self.expect_type_arity(name, 1, args.len(), *span) {
+                        let inner = self.resolve_type_expr_with_visiting(&args[0], visiting);
+                        Type::Task(Box::new(inner))
+                    } else {
+                        Type::Task(Box::new(Type::Unknown))
+                    }
+                }
                 _ => {
-                    self.expect_type_arity(name, 0, args.len(), *span);
                     if self.raw_type_aliases.contains_key(name) {
+                        self.expect_type_arity(name, 0, args.len(), *span);
                         if let Some(info) = self.resolve_type_alias(name, visiting) {
                             if info.distinct {
                                 Type::Distinct(name.clone())
@@ -545,11 +1116,60 @@ impl Checker {
                         } else {
                             Type::Unknown
                         }
-                    } else if self.raw_structs.contains_key(name) {
-                        Type::Struct(name.clone())
-                    } else if self.raw_enums.contains_key(name) {
-                        Type::Enum(name.clone())
+                    } else if let Some(sdecl) = self.raw_structs.get(name).cloned() {
+                        if sdecl.type_params.is_empty() {
+                            self.expect_type_arity(name, 0, args.len(), *span);
+                            Type::Struct(name.clone())
+                        } else if self.expect_type_arity(name, sdecl.type_params.len(), args.len(), *span) {
+                            let resolved_args: Vec<Type> = args
+                                .iter()
+                                .map(|a| self.resolve_type_expr_with_visiting(a, visiting))
+                                .collect();
+                            let tps: Vec<(String, Option<String>)> = sdecl
+                                .type_params
+                                .iter()
+                                .map(|tp| (tp.name.clone(), tp.bound.clone()))
+                                .collect();
+                            self.pending_bound_checks.push(PendingBoundCheck {
+                                type_params: tps,
+                                type_args: resolved_args.clone(),
+                                span: *span,
+                            });
+                            Type::GenericStruct(name.clone(), resolved_args)
+                        } else {
+                            Type::GenericStruct(
+                                name.clone(),
+                                vec![Type::Unknown; sdecl.type_params.len()],
+                            )
+                        }
+                    } else if let Some(edecl) = self.raw_enums.get(name).cloned() {
+                        if edecl.type_params.is_empty() {
+                            self.expect_type_arity(name, 0, args.len(), *span);
+                            Type::Enum(name.clone())
+                        } else if self.expect_type_arity(name, edecl.type_params.len(), args.len(), *span) {
+                            let resolved_args: Vec<Type> = args
+                                .iter()
+                                .map(|a| self.resolve_type_expr_with_visiting(a, visiting))
+                                .collect();
+                            let tps: Vec<(String, Option<String>)> = edecl
+                                .type_params
+                                .iter()
+                                .map(|tp| (tp.name.clone(), tp.bound.clone()))
+                                .collect();
+                            self.pending_bound_checks.push(PendingBoundCheck {
+                                type_params: tps,
+                                type_args: resolved_args.clone(),
+                                span: *span,
+                            });
+                            Type::GenericEnum(name.clone(), resolved_args)
+                        } else {
+                            Type::GenericEnum(
+                                name.clone(),
+                                vec![Type::Unknown; edecl.type_params.len()],
+                            )
+                        }
                     } else if self.raw_errors.contains_key(name) {
+                        self.expect_type_arity(name, 0, args.len(), *span);
                         Type::Error(name.clone())
                     } else {
                         self.diags.push(
@@ -568,19 +1188,102 @@ impl Checker {
         }
     }
 
+    fn flush_bound_checks(&mut self) {
+        let checks = std::mem::take(&mut self.pending_bound_checks);
+        for check in checks {
+            self.check_trait_bounds(&check.type_params, &check.type_args, check.span);
+        }
+    }
+
+    fn check_trait_bounds(
+        &mut self,
+        type_params: &[(String, Option<String>)],
+        type_args: &[Type],
+        span: Span,
+    ) {
+        for ((tp_name, bound_opt), arg_ty) in type_params.iter().zip(type_args.iter()) {
+            let Some(trait_name) = bound_opt else {
+                continue;
+            };
+            if *arg_ty == Type::Unknown {
+                continue;
+            }
+            if !self.type_satisfies_trait(arg_ty, trait_name) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0206",
+                        "trait-bound-not-satisfied",
+                        span,
+                        format!(
+                            "type `{}` does not implement trait `{}` (required by type parameter `{}`)",
+                            arg_ty.display_name(),
+                            trait_name,
+                            tp_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "implement `impl {} for {}`",
+                        trait_name,
+                        arg_ty.display_name()
+                    )),
+                );
+            }
+        }
+    }
+
+    fn type_satisfies_trait(&self, ty: &Type, trait_name: &str) -> bool {
+        if *ty == Type::Unknown {
+            return true;
+        }
+        if let Type::TypeParam(tp_name) = ty {
+            if tp_name == "Self" {
+                return true;
+            }
+            return self
+                .active_type_params
+                .get(tp_name)
+                .and_then(|b| b.as_deref())
+                == Some(trait_name);
+        }
+        let Some(type_name) = Self::impl_target_name(ty) else {
+            return false;
+        };
+        if !self
+            .checked
+            .trait_impls
+            .contains(&(type_name.clone(), trait_name.to_string()))
+        {
+            return false;
+        }
+        if let Some(impl_tps) = self.trait_impl_bounds.get(&(type_name, trait_name.to_string())) {
+            let args: &[Type] = match ty {
+                Type::GenericStruct(_, a) | Type::GenericEnum(_, a) => a,
+                _ => &[],
+            };
+            if args.len() == impl_tps.len() {
+                for ((_, b_opt), a) in impl_tps.iter().zip(args.iter()) {
+                    if let Some(b) = b_opt {
+                        if !self.type_satisfies_trait(a, b) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn expect_type_arity(&mut self, name: &str, expected: usize, actual: usize, span: Span) -> bool {
         if expected != actual {
-            self.diags.push(
-                Diagnostic::error(
-                    "E0204",
-                    "type-arity-mismatch",
-                    span,
-                    format!(
-                        "type `{}` expects {} type argument(s), found {}",
-                        name, expected, actual
-                    ),
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "type-arity-mismatch",
+                span,
+                format!(
+                    "type `{}` expects {} type argument(s), found {}",
+                    name, expected, actual
                 ),
-            );
+            ));
             false
         } else {
             true
@@ -588,13 +1291,14 @@ impl Checker {
     }
 
     // -------------------------------------------------------------------------
-    // Pass 2: Functions & Tests
+    // Pass 2: Functions, Methods & Tests
     // -------------------------------------------------------------------------
 
     fn check_items(&mut self, program: &Program) {
         for item in &program.items {
             match item {
                 Item::Fn(decl) => self.check_fn(decl),
+                Item::Impl(decl) => self.check_impl(decl),
                 Item::Test(decl) => self.check_test(decl),
                 _ => {}
             }
@@ -606,9 +1310,81 @@ impl Checker {
             return;
         };
 
+        self.set_active_type_params(&sig.type_params);
+        self.check_callable_body(
+            &decl.name,
+            &sig,
+            None,
+            &decl.params,
+            &decl.requires,
+            &decl.ensures,
+            &decl.body,
+            decl.span,
+        );
+        self.active_type_params.clear();
+    }
+
+    fn check_impl(&mut self, decl: &ImplDecl) {
+        let impl_tps: Vec<(String, Option<String>)> = decl
+            .type_params
+            .iter()
+            .map(|tp| (tp.name.clone(), tp.bound.clone()))
+            .collect();
+        self.set_active_type_params(&impl_tps);
+        let target_ty = self.resolve_type_expr(&decl.target);
+        self.flush_bound_checks();
+
+        let Some(type_name) = Self::impl_target_name(&target_ty) else {
+            self.active_type_params.clear();
+            return;
+        };
+
+        self.current_self_type = Some(target_ty.clone());
+        for m in &decl.methods {
+            let Some(sig) = self
+                .checked
+                .methods
+                .get(&(type_name.clone(), m.name.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            self.set_active_type_params(&impl_tps);
+            for (tp, b) in &sig.type_params {
+                self.active_type_params.insert(tp.clone(), b.clone());
+            }
+            let fn_label = format!("{}.{}", type_name, m.name);
+            let receiver = sig.self_mode.map(|mode| (target_ty.clone(), mode));
+            self.check_callable_body(
+                &fn_label,
+                &sig,
+                receiver,
+                &m.params,
+                &m.requires,
+                &m.ensures,
+                &m.body,
+                m.span,
+            );
+        }
+        self.current_self_type = None;
+        self.active_type_params.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_callable_body(
+        &mut self,
+        fn_label: &str,
+        sig: &FnSig,
+        receiver: Option<(Type, SelfMode)>,
+        raw_params: &[Param],
+        requires: &[Expr],
+        ensures: &[Expr],
+        body: &Block,
+        decl_span: Span,
+    ) {
         self.scopes.clear();
         self.push_scope();
-        self.current_fn_name = Some(decl.name.clone());
+        self.current_fn_name = Some(fn_label.to_string());
         self.current_fn_uses = sig.uses.clone();
         self.allowed_caps = sig.uses.clone();
         self.fn_ret_type = sig.ret.clone();
@@ -616,11 +1392,39 @@ impl Checker {
         self.in_test = false;
         self.in_contract = false;
         self.loop_depth = 0;
+        self.scope_depths.clear();
 
-        // Bind parameters (only unique ones matching sig.params)
+        if self.contains_task_type(&sig.ret) {
+            self.diags.push(Diagnostic::error(
+                "E0405",
+                "task-escapes-scope",
+                decl_span,
+                format!("function `{}` cannot return `Task[...]`", fn_label),
+            ));
+        }
+
+        let mut param_start = 0;
+        if let Some((self_ty, mode)) = receiver {
+            if let Some(first) = raw_params.first().filter(|p| p.name == "self") {
+                self.scopes.last_mut().unwrap().insert(
+                    "self".to_string(),
+                    VarInfo {
+                        ty: self_ty,
+                        mutable: mode == SelfMode::Mut,
+                        used: false,
+                        span: first.span,
+                        is_param: true,
+                        suppress_unused: true,
+                        scope_depth: 0,
+                    },
+                );
+                param_start = 1;
+            }
+        }
+
         let mut seen = HashSet::new();
-        for p in &decl.params {
-            if !seen.insert(p.name.clone()) {
+        for p in &raw_params[param_start..] {
+            if p.name == "self" || !seen.insert(p.name.clone()) {
                 continue;
             }
             let ty = sig
@@ -633,25 +1437,31 @@ impl Checker {
                 p.name.clone(),
                 VarInfo {
                     ty,
-                    mutable: false,
+                    mutable: p.is_mut,
                     used: false,
                     span: p.span,
                     is_param: true,
                     suppress_unused: p.name.starts_with('_'),
+                    scope_depth: 0,
                 },
             );
         }
 
         // Check requires contracts (pure!)
-        if !decl.requires.is_empty() {
+        if !requires.is_empty() {
             let saved_caps = self.allowed_caps.clone();
             let saved_err = self.fn_err_type.clone();
             self.allowed_caps.clear();
             self.fn_err_type = None;
             self.in_contract = true;
-            for req in &decl.requires {
+            for req in requires {
                 let req_ty = self.check_expr(req, Some(&Type::Bool));
-                self.expect_type(&req_ty, &Type::Bool, req.span, "`requires` contract must evaluate to `Bool`");
+                self.expect_type(
+                    &req_ty,
+                    &Type::Bool,
+                    req.span,
+                    "`requires` contract must evaluate to `Bool`",
+                );
             }
             self.in_contract = false;
             self.allowed_caps = saved_caps;
@@ -659,27 +1469,34 @@ impl Checker {
         }
 
         // Check ensures contracts (pure, with `result` in scope!)
-        if !decl.ensures.is_empty() {
+        if !ensures.is_empty() {
             let saved_caps = self.allowed_caps.clone();
             let saved_err = self.fn_err_type.clone();
             self.allowed_caps.clear();
             self.fn_err_type = None;
             self.in_contract = true;
             self.push_scope();
+            let result_depth = self.scopes.len().saturating_sub(1);
             self.scopes.last_mut().unwrap().insert(
                 "result".to_string(),
                 VarInfo {
                     ty: sig.ret.clone(),
                     mutable: false,
                     used: true,
-                    span: decl.span,
+                    span: decl_span,
                     is_param: false,
                     suppress_unused: true,
+                    scope_depth: result_depth,
                 },
             );
-            for ens in &decl.ensures {
+            for ens in ensures {
                 let ens_ty = self.check_expr(ens, Some(&Type::Bool));
-                self.expect_type(&ens_ty, &Type::Bool, ens.span, "`ensures` contract must evaluate to `Bool`");
+                self.expect_type(
+                    &ens_ty,
+                    &Type::Bool,
+                    ens.span,
+                    "`ensures` contract must evaluate to `Bool`",
+                );
             }
             self.pop_scope();
             self.in_contract = false;
@@ -693,24 +1510,33 @@ impl Checker {
         } else {
             Some(sig.ret.clone())
         };
-        let (body_ty, outcome) = self.check_block_inner(&decl.body, expected_body.as_ref(), false);
+        let (body_ty, outcome) = self.check_block_inner(body, expected_body.as_ref(), false);
         if sig.ret != Type::Unit && !outcome.diverges {
             self.expect_type(
                 &body_ty,
                 &sig.ret,
-                decl.body.span,
+                body.span,
                 &format!(
                     "function `{}` must return `{}`",
-                    decl.name,
+                    fn_label,
                     sig.ret.display_name()
                 ),
             );
+        }
+        if !outcome.diverges && self.contains_task_type(&body_ty) {
+            self.diags.push(Diagnostic::error(
+                "E0405",
+                "task-escapes-scope",
+                body.span,
+                format!("function `{}` cannot return `Task[...]`", fn_label),
+            ));
         }
 
         self.pop_scope();
         self.current_fn_name = None;
         self.current_fn_uses.clear();
         self.allowed_caps.clear();
+        self.scope_depths.clear();
     }
 
     fn check_test(&mut self, decl: &TestDecl) {
@@ -724,6 +1550,8 @@ impl Checker {
         self.in_test = true;
         self.in_contract = false;
         self.loop_depth = 0;
+        self.scope_depths.clear();
+        self.active_type_params.clear();
 
         self.check_block_inner(&decl.body, None, false);
 
@@ -731,6 +1559,7 @@ impl Checker {
         self.current_fn_name = None;
         self.allowed_caps.clear();
         self.in_test = false;
+        self.scope_depths.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -783,6 +1612,7 @@ impl Checker {
                 )),
             );
         }
+        let depth = self.scopes.len().saturating_sub(1);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(
                 name.to_string(),
@@ -793,6 +1623,7 @@ impl Checker {
                     span,
                     is_param: false,
                     suppress_unused: name.starts_with('_'),
+                    scope_depth: depth,
                 },
             );
         }
@@ -806,6 +1637,23 @@ impl Checker {
             }
         }
         None
+    }
+
+    fn lookup_var_scope_depth(&self, name: &str) -> Option<usize> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some(info.scope_depth);
+            }
+        }
+        None
+    }
+
+    fn root_var_scope_depth(&self, expr: &Expr) -> Option<usize> {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.lookup_var_scope_depth(name),
+            ExprKind::Field { base, .. } => self.root_var_scope_depth(base),
+            _ => None,
+        }
     }
 
     fn is_var_in_scope(&self, name: &str) -> bool {
@@ -860,7 +1708,11 @@ impl Checker {
                 value,
                 span,
             } => {
-                let annot_ty = ty.as_ref().map(|te| self.resolve_type_expr(te));
+                let annot_ty = ty.as_ref().map(|te| {
+                    let t = self.resolve_type_expr(te);
+                    self.flush_bound_checks();
+                    t
+                });
                 let val_ty = self.check_expr(value, annot_ty.as_ref());
                 let final_ty = if let Some(ref at) = annot_ty {
                     self.expect_type(
@@ -891,6 +1743,25 @@ impl Checker {
                     value.span,
                     "type mismatch in assignment",
                 );
+                if let Some(&entry_depth) = self.scope_depths.last() {
+                    if self.contains_task_type(&val_ty) || self.contains_task_type(&target_ty) {
+                        if let Some(root_depth) = self.root_var_scope_depth(target) {
+                            if root_depth < entry_depth {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0405",
+                                        "task-escapes-scope",
+                                        *span,
+                                        "cannot assign `Task[...]` to a variable declared outside `scope`",
+                                    )
+                                    .with_hint(
+                                        "call `.join()` inside `scope` and store the joined value instead",
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 (Type::Unit, StmtOutcome { diverges: false })
             }
 
@@ -905,6 +1776,14 @@ impl Checker {
                             *span,
                             "return value type does not match function return type",
                         );
+                        if self.contains_task_type(&val_ty) {
+                            self.diags.push(Diagnostic::error(
+                                "E0405",
+                                "task-escapes-scope",
+                                *span,
+                                "cannot return `Task[...]` from function or `scope`",
+                            ));
+                        }
                     }
                     None => {
                         if ret_target != Type::Unit && ret_target != Type::Unknown {
@@ -950,18 +1829,16 @@ impl Checker {
                     }
                     Some(ref err_ty) => {
                         if !self.types_compatible(&val_ty, err_ty) {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    "E0402",
-                                    "error-propagation",
-                                    *span,
-                                    format!(
-                                        "`fail` error type `{}` does not match declared `! {}`",
-                                        val_ty.display_name(),
-                                        err_ty.display_name()
-                                    ),
+                            self.diags.push(Diagnostic::error(
+                                "E0402",
+                                "error-propagation",
+                                *span,
+                                format!(
+                                    "`fail` error type `{}` does not match declared `! {}`",
+                                    val_ty.display_name(),
+                                    err_ty.display_name()
                                 ),
-                            );
+                            ));
                         }
                     }
                 }
@@ -994,7 +1871,12 @@ impl Checker {
 
             Stmt::While { cond, body, .. } => {
                 let cond_ty = self.check_expr(cond, Some(&Type::Bool));
-                self.expect_type(&cond_ty, &Type::Bool, cond.span, "`while` condition must be `Bool`");
+                self.expect_type(
+                    &cond_ty,
+                    &Type::Bool,
+                    cond.span,
+                    "`while` condition must be `Bool`",
+                );
                 self.loop_depth += 1;
                 self.check_block(body, None);
                 self.loop_depth -= 1;
@@ -1038,17 +1920,15 @@ impl Checker {
                             Type::List(inner) => *inner,
                             Type::Unknown => Type::Unknown,
                             other => {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        "E0204",
-                                        "type-mismatch",
-                                        iter_expr.span,
-                                        format!(
-                                            "`for` requires a `List[T]` or integer range, found `{}`",
-                                            other.display_name()
-                                        ),
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "type-mismatch",
+                                    iter_expr.span,
+                                    format!(
+                                        "`for` requires a `List[T]` or integer range, found `{}`",
+                                        other.display_name()
                                     ),
-                                );
+                                ));
                                 Type::Unknown
                             }
                         }
@@ -1081,19 +1961,20 @@ impl Checker {
                                 assign_span,
                                 format!("cannot assign to immutable variable `{}`", name),
                             )
-                            .with_hint(format!("declare `{}` with `let mut {} = ...`", name, name)),
+                            .with_hint(format!(
+                                "declare `{}` with `let mut {} = ...`",
+                                name, name
+                            )),
                         );
                     }
                     ty
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0102",
-                            "undefined-variable",
-                            target.span,
-                            format!("undefined variable `{}`", name),
-                        ),
-                    );
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "undefined-variable",
+                        target.span,
+                        format!("undefined variable `{}`", name),
+                    ));
                     self.record_node_type(target.span, &Type::Unknown);
                     Type::Unknown
                 }
@@ -1105,6 +1986,24 @@ impl Checker {
                         if let Some(info) = self.checked.structs.get(sname) {
                             if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == name) {
                                 fty.clone()
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0102",
+                                    "unknown-field",
+                                    target.span,
+                                    format!("struct `{}` has no field `{}`", sname, name),
+                                ));
+                                Type::Unknown
+                            }
+                        } else {
+                            Type::Unknown
+                        }
+                    }
+                    Type::GenericStruct(sname, type_args) => {
+                        if let Some(info) = self.checked.structs.get(sname) {
+                            if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == name) {
+                                let subst = Self::build_subst(&info.type_params, type_args);
+                                Self::subst_type(fty, &subst)
                             } else {
                                 self.diags.push(Diagnostic::error(
                                     "E0102",
@@ -1139,7 +2038,11 @@ impl Checker {
                             "E0204",
                             "invalid-assign-target",
                             target.span,
-                            format!("cannot assign to field `{}` of type `{}`", name, other.display_name()),
+                            format!(
+                                "cannot assign to field `{}` of type `{}`",
+                                name,
+                                other.display_name()
+                            ),
                         ));
                         Type::Unknown
                     }
@@ -1149,14 +2052,12 @@ impl Checker {
             }
             ExprKind::Index { .. } => {
                 self.check_expr(target, None);
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0204",
-                        "invalid-assign-target",
-                        assign_span,
-                        "cannot assign through list indexing because `list[i]` returns `Option[T]`",
-                    ),
-                );
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "invalid-assign-target",
+                    assign_span,
+                    "cannot assign through list indexing because `list[i]` returns `Option[T]`",
+                ));
                 Type::Unknown
             }
             _ => {
@@ -1187,7 +2088,10 @@ impl Checker {
                                     method, name
                                 ),
                             )
-                            .with_hint(format!("declare `{}` with `let mut {} = ...`", name, name)),
+                            .with_hint(format!(
+                                "declare `{}` with `let mut {} = ...`",
+                                name, name
+                            )),
                         );
                     }
                 }
@@ -1196,14 +2100,15 @@ impl Checker {
                 self.verify_mutable_receiver(base, method);
             }
             _ => {
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0203",
-                        "immutable-assign",
-                        expr.span,
-                        format!("`.{}()` requires a mutable variable receiver (`let mut`)", method),
+                self.diags.push(Diagnostic::error(
+                    "E0203",
+                    "immutable-assign",
+                    expr.span,
+                    format!(
+                        "`.{}()` requires a mutable variable receiver (`let mut`)",
+                        method
                     ),
-                );
+                ));
             }
         }
     }
@@ -1240,14 +2145,12 @@ impl Checker {
                         Type::Option(Box::new(Type::Unknown))
                     }
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0102",
-                            "undefined-variable",
-                            expr.span,
-                            format!("undefined variable `{}`", name),
-                        ),
-                    );
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "undefined-variable",
+                        expr.span,
+                        format!("undefined variable `{}`", name),
+                    ));
                     Type::Unknown
                 }
             }
@@ -1289,73 +2192,11 @@ impl Checker {
                 }
             }
 
-            ExprKind::StructLit { name, fields } => {
-                if let Some(info) = self.checked.structs.get(name).cloned() {
-                    let mut provided = HashMap::new();
-                    for (fname, fexpr) in fields {
-                        if provided.contains_key(fname) {
-                            self.diags.push(Diagnostic::error(
-                                "E0101",
-                                "duplicate-field",
-                                fexpr.span,
-                                format!("duplicate field `{}` in `{}` literal", fname, name),
-                            ));
-                            self.check_expr(fexpr, None);
-                            continue;
-                        }
-                        if let Some((_, decl_ty)) = info.fields.iter().find(|(n, _)| n == fname) {
-                            let val_ty = self.check_expr(fexpr, Some(decl_ty));
-                            self.expect_type(
-                                &val_ty,
-                                decl_ty,
-                                fexpr.span,
-                                &format!("field `{}.{}` type mismatch", name, fname),
-                            );
-                            provided.insert(fname.clone(), ());
-                        } else {
-                            self.check_expr(fexpr, None);
-                            self.diags.push(Diagnostic::error(
-                                "E0102",
-                                "unknown-field",
-                                fexpr.span,
-                                format!("struct `{}` has no field `{}`", name, fname),
-                            ));
-                        }
-                    }
-                    let missing: Vec<&str> = info
-                        .fields
-                        .iter()
-                        .filter(|(n, _)| !provided.contains_key(n))
-                        .map(|(n, _)| n.as_str())
-                        .collect();
-                    if !missing.is_empty() {
-                        self.diags.push(
-                            Diagnostic::error(
-                                "E0204",
-                                "missing-struct-fields",
-                                expr.span,
-                                format!(
-                                    "missing field(s) in `{}` literal: {}",
-                                    name,
-                                    missing.join(", ")
-                                ),
-                            ),
-                        );
-                    }
-                    Type::Struct(name.clone())
-                } else {
-                    for (_, fexpr) in fields {
-                        self.check_expr(fexpr, None);
-                    }
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "undefined-type",
-                        expr.span,
-                        format!("unknown struct `{}`", name),
-                    ));
-                    Type::Unknown
-                }
-            }
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => self.check_struct_lit(name, type_args, fields, expr.span, expected),
 
             ExprKind::Field { base, name } => self.check_field_expr(base, name, expr.span, expected),
 
@@ -1378,15 +2219,17 @@ impl Checker {
                 }
             }
 
-            ExprKind::Call { callee, args } => {
-                self.check_call_expr(callee, args, expr.span, expected, in_error_handler)
-            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call_expr(callee, type_args, args, expr.span, expected, in_error_handler),
 
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
                     let inner_ty = self.check_expr(inner, expected);
                     match inner_ty {
-                        Type::Int | Type::Float | Type::Unknown => inner_ty,
+                        Type::Int | Type::Int32 | Type::Float | Type::Unknown => inner_ty,
                         other => {
                             self.diags.push(
                                 Diagnostic::error(
@@ -1398,7 +2241,7 @@ impl Checker {
                                 .with_hint(if matches!(other, Type::Distinct(_)) {
                                     "unwrap distinct type with `.value` before negation"
                                 } else {
-                                    "unary `-` requires `Int` or `Float`"
+                                    "unary `-` requires `Int`, `Int32`, or `Float`"
                                 }),
                             );
                             Type::Unknown
@@ -1425,7 +2268,12 @@ impl Checker {
                 let (inner_ty, err_ty) = self.check_fallible_operand(inner, expected, "`?`");
                 if let Some(e) = err_ty {
                     self.record_node_error(expr.span, &e);
-                    if self.checked.node_errors.get(&Self::span_key(inner.span)).is_none() {
+                    if self
+                        .checked
+                        .node_errors
+                        .get(&Self::span_key(inner.span))
+                        .is_none()
+                    {
                         self.record_node_error(inner.span, &e);
                     }
                     match self.fn_err_type.clone() {
@@ -1477,7 +2325,12 @@ impl Checker {
             } => {
                 let (ok_ty, err_ty) = self.check_fallible_operand(inner, expected, "`catch`");
                 let err_bind_ty = err_ty.unwrap_or(Type::Unknown);
-                if self.checked.node_errors.get(&Self::span_key(inner.span)).is_none() {
+                if self
+                    .checked
+                    .node_errors
+                    .get(&Self::span_key(inner.span))
+                    .is_none()
+                {
                     self.record_node_error(inner.span, &err_bind_ty);
                 }
                 self.record_node_error(expr.span, &err_bind_ty);
@@ -1488,7 +2341,8 @@ impl Checker {
                 } else {
                     expected.cloned()
                 };
-                let (h_ty, h_out) = self.check_block_inner(handler, handler_expected.as_ref(), false);
+                let (h_ty, h_out) =
+                    self.check_block_inner(handler, handler_expected.as_ref(), false);
                 self.pop_scope();
                 if !h_out.diverges {
                     self.expect_type(
@@ -1505,7 +2359,10 @@ impl Checker {
                 }
             }
 
-            ExprKind::NullCoalesce { expr: inner, fallback } => {
+            ExprKind::NullCoalesce {
+                expr: inner,
+                fallback,
+            } => {
                 let ok_ty = self.check_null_coalesce_operand(inner, expected);
                 let fb_expected = if ok_ty != Type::Unknown {
                     Some(ok_ty.clone())
@@ -1595,6 +2452,46 @@ impl Checker {
                 body_ty
             }
 
+            ExprKind::Scope { body } => {
+                let entry_depth = self.scopes.len();
+                self.scope_depths.push(entry_depth);
+                let (body_ty, body_out) = self.check_block(body, expected);
+                self.scope_depths.pop();
+                outcome.diverges = body_out.diverges;
+                if !body_out.diverges && self.contains_task_type(&body_ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0405",
+                            "task-escapes-scope",
+                            expr.span,
+                            "cannot return `Task[...]` from `scope` block",
+                        )
+                        .with_hint("call `.join()` on spawned tasks before exiting `scope`"),
+                    );
+                }
+                body_ty
+            }
+
+            ExprKind::Spawn { expr: inner } => {
+                if self.scope_depths.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0404",
+                            "spawn-outside-scope",
+                            expr.span,
+                            "`spawn` can only be used inside a `scope { ... }` block",
+                        )
+                        .with_hint("wrap the concurrent work in `scope { ... }`"),
+                    );
+                }
+                let inner_exp = match expected {
+                    Some(Type::Task(t)) => Some(t.as_ref()),
+                    _ => None,
+                };
+                let inner_ty = self.check_expr(inner, inner_exp);
+                Type::Task(Box::new(inner_ty))
+            }
+
             ExprKind::Block(block) => {
                 let (ty, b_out) = self.check_block(block, expected);
                 outcome.diverges = b_out.diverges;
@@ -1606,6 +2503,207 @@ impl Checker {
         (ty, outcome)
     }
 
+    fn check_struct_lit(
+        &mut self,
+        name: &str,
+        type_args: &[TypeExpr],
+        fields: &[(String, Expr)],
+        expr_span: Span,
+        expected: Option<&Type>,
+    ) -> Type {
+        let Some(info) = self.checked.structs.get(name).cloned() else {
+            for (_, fexpr) in fields {
+                self.check_expr(fexpr, None);
+            }
+            self.diags.push(Diagnostic::error(
+                "E0102",
+                "undefined-type",
+                expr_span,
+                format!("unknown struct `{}`", name),
+            ));
+            return Type::Unknown;
+        };
+
+        let (subst, concrete_args) = if info.type_params.is_empty() {
+            if !type_args.is_empty() {
+                self.expect_type_arity(name, 0, type_args.len(), expr_span);
+            }
+            (HashMap::new(), Vec::new())
+        } else if !type_args.is_empty() {
+            let mut resolved = Vec::new();
+            if self.expect_type_arity(name, info.type_params.len(), type_args.len(), expr_span) {
+                for ta in type_args {
+                    resolved.push(self.resolve_type_expr(ta));
+                }
+                self.flush_bound_checks();
+                self.check_trait_bounds(&info.type_params, &resolved, expr_span);
+                self.record_generic_call(expr_span, resolved.clone());
+            } else {
+                resolved = vec![Type::Unknown; info.type_params.len()];
+            }
+            let subst = Self::build_subst(&info.type_params, &resolved);
+            (subst, resolved)
+        } else {
+            // Infer type arguments from fields & expected
+            let mut subst = HashMap::new();
+            if let Some(Type::GenericStruct(en, eargs)) = expected {
+                if en == name && eargs.len() == info.type_params.len() {
+                    for ((tp, _), ea) in info.type_params.iter().zip(eargs.iter()) {
+                        if *ea != Type::Unknown {
+                            subst.insert(tp.clone(), ea.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut checked_vals: HashMap<String, (Span, Type)> = HashMap::new();
+            for (fname, fexpr) in fields {
+                if checked_vals.contains_key(fname) {
+                    self.diags.push(Diagnostic::error(
+                        "E0101",
+                        "duplicate-field",
+                        fexpr.span,
+                        format!("duplicate field `{}` in `{}` literal", fname, name),
+                    ));
+                    self.check_expr(fexpr, None);
+                    continue;
+                }
+                if let Some((_, decl_ty)) = info.fields.iter().find(|(n, _)| n == fname) {
+                    let partial_exp = Self::subst_type(decl_ty, &subst);
+                    let hint = if Self::has_unresolved_type_param(&partial_exp) {
+                        None
+                    } else {
+                        Some(&partial_exp)
+                    };
+                    let val_ty = self.check_expr(fexpr, hint);
+                    self.unify_type(decl_ty, &val_ty, &mut subst);
+                    checked_vals.insert(fname.clone(), (fexpr.span, val_ty));
+                } else {
+                    self.check_expr(fexpr, None);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-field",
+                        fexpr.span,
+                        format!("struct `{}` has no field `{}`", name, fname),
+                    ));
+                }
+            }
+
+            let mut concrete = Vec::with_capacity(info.type_params.len());
+            for (tp, _) in &info.type_params {
+                if let Some(t) = subst.get(tp) {
+                    concrete.push(t.clone());
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "cannot-infer-type",
+                        expr_span,
+                        format!(
+                            "cannot infer type argument `{}` for struct `{}`",
+                            tp, name
+                        ),
+                    ));
+                    concrete.push(Type::Unknown);
+                }
+            }
+            self.check_trait_bounds(&info.type_params, &concrete, expr_span);
+            self.record_generic_call(expr_span, concrete.clone());
+
+            let full_subst = Self::build_subst(&info.type_params, &concrete);
+            for (fname, _fexpr) in fields {
+                if let (Some((_, decl_ty)), Some((fspan, val_ty))) = (
+                    info.fields.iter().find(|(n, _)| n == fname),
+                    checked_vals.get(fname),
+                ) {
+                    let expected_ty = Self::subst_type(decl_ty, &full_subst);
+                    self.expect_type(
+                        val_ty,
+                        &expected_ty,
+                        *fspan,
+                        &format!("field `{}.{}` type mismatch", name, fname),
+                    );
+                }
+            }
+
+            let missing: Vec<&str> = info
+                .fields
+                .iter()
+                .filter(|(n, _)| !checked_vals.contains_key(n))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if !missing.is_empty() {
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "missing-struct-fields",
+                    expr_span,
+                    format!(
+                        "missing field(s) in `{}` literal: {}",
+                        name,
+                        missing.join(", ")
+                    ),
+                ));
+            }
+
+            return Type::GenericStruct(name.to_string(), concrete);
+        };
+
+        let mut provided = HashSet::new();
+        for (fname, fexpr) in fields {
+            if !provided.insert(fname.clone()) {
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    "duplicate-field",
+                    fexpr.span,
+                    format!("duplicate field `{}` in `{}` literal", fname, name),
+                ));
+                self.check_expr(fexpr, None);
+                continue;
+            }
+            if let Some((_, decl_ty)) = info.fields.iter().find(|(n, _)| n == fname) {
+                let expected_ty = Self::subst_type(decl_ty, &subst);
+                let val_ty = self.check_expr(fexpr, Some(&expected_ty));
+                self.expect_type(
+                    &val_ty,
+                    &expected_ty,
+                    fexpr.span,
+                    &format!("field `{}.{}` type mismatch", name, fname),
+                );
+            } else {
+                self.check_expr(fexpr, None);
+                self.diags.push(Diagnostic::error(
+                    "E0102",
+                    "unknown-field",
+                    fexpr.span,
+                    format!("struct `{}` has no field `{}`", name, fname),
+                ));
+            }
+        }
+        let missing: Vec<&str> = info
+            .fields
+            .iter()
+            .filter(|(n, _)| !provided.contains(n))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !missing.is_empty() {
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "missing-struct-fields",
+                expr_span,
+                format!(
+                    "missing field(s) in `{}` literal: {}",
+                    name,
+                    missing.join(", ")
+                ),
+            ));
+        }
+
+        if info.type_params.is_empty() {
+            Type::Struct(name.to_string())
+        } else {
+            Type::GenericStruct(name.to_string(), concrete_args)
+        }
+    }
+
     fn check_fallible_operand(
         &mut self,
         inner: &Expr,
@@ -1613,11 +2711,16 @@ impl Checker {
         op_name: &str,
     ) -> (Type, Option<Type>) {
         // Check inner with in_error_handler = true so a naked fallible call doesn't emit E0403.
-        let expected_res = expected.map(|t| Type::Result(Box::new(t.clone()), Box::new(Type::Unknown)));
+        let expected_res =
+            expected.map(|t| Type::Result(Box::new(t.clone()), Box::new(Type::Unknown)));
         let (ty, _) = self.check_expr_with_outcome(inner, expected_res.as_ref(), true);
 
-        if let Some(call_err) = self.checked.node_errors.get(&Self::span_key(inner.span)).cloned() {
-            // Fallible function call!
+        if let Some(call_err) = self
+            .checked
+            .node_errors
+            .get(&Self::span_key(inner.span))
+            .cloned()
+        {
             return (ty, Some(call_err));
         }
 
@@ -1658,7 +2761,11 @@ impl Checker {
 
     fn check_null_coalesce_operand(&mut self, inner: &Expr, expected: Option<&Type>) -> Type {
         let (ty, _) = self.check_expr_with_outcome(inner, None, true);
-        if self.checked.node_errors.contains_key(&Self::span_key(inner.span)) {
+        if self
+            .checked
+            .node_errors
+            .contains_key(&Self::span_key(inner.span))
+        {
             return ty;
         }
         match ty {
@@ -1697,12 +2804,26 @@ impl Checker {
                     };
                 }
                 if let Some(info) = self.checked.enums.get(ident).cloned() {
-                    self.record_node_type(base.span, &Type::Enum(ident.clone()));
-                    return self.check_unit_variant(&info, ident, name, span, Type::Enum(ident.clone()));
+                    let ety = if info.type_params.is_empty() {
+                        Type::Enum(ident.clone())
+                    } else {
+                        let resolved_args = match expected {
+                            Some(Type::GenericEnum(en, args))
+                                if en == ident && args.len() == info.type_params.len() =>
+                            {
+                                args.clone()
+                            }
+                            _ => vec![Type::Unknown; info.type_params.len()],
+                        };
+                        Type::GenericEnum(ident.clone(), resolved_args)
+                    };
+                    self.record_node_type(base.span, &ety);
+                    return self.check_unit_variant(&info, ident, name, span, ety);
                 }
                 if let Some(info) = self.checked.errors.get(ident).cloned() {
-                    self.record_node_type(base.span, &Type::Error(ident.clone()));
-                    return self.check_unit_variant(&info, ident, name, span, Type::Error(ident.clone()));
+                    let ety = Type::Error(ident.clone());
+                    self.record_node_type(base.span, &ety);
+                    return self.check_unit_variant(&info, ident, name, span, ety);
                 }
             }
         }
@@ -1726,6 +2847,24 @@ impl Checker {
                     Type::Unknown
                 }
             }
+            Type::GenericStruct(sname, type_args) => {
+                if let Some(info) = self.checked.structs.get(sname) {
+                    if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == name) {
+                        let subst = Self::build_subst(&info.type_params, type_args);
+                        Self::subst_type(fty, &subst)
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-field",
+                            span,
+                            format!("struct `{}` has no field `{}`", sname, name),
+                        ));
+                        Type::Unknown
+                    }
+                } else {
+                    Type::Unknown
+                }
+            }
             Type::Distinct(dname) => {
                 if name == "value" {
                     if let Some(info) = self.checked.type_aliases.get(dname) {
@@ -1734,17 +2873,15 @@ impl Checker {
                         Type::Unknown
                     }
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0204",
-                            "unknown-field",
-                            span,
-                            format!(
-                                "distinct type `{}` has no field `{}` (use `.value` to unwrap)",
-                                dname, name
-                            ),
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "unknown-field",
+                        span,
+                        format!(
+                            "distinct type `{}` has no field `{}` (use `.value` to unwrap)",
+                            dname, name
                         ),
-                    );
+                    ));
                     Type::Unknown
                 }
             }
@@ -1771,19 +2908,17 @@ impl Checker {
     ) -> Type {
         if let Some(v) = info.variants.iter().find(|v| v.name == variant_name) {
             if !v.fields.is_empty() {
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0204",
-                        "variant-arity-mismatch",
-                        span,
-                        format!(
-                            "variant `{}.{}` expects {} argument(s)",
-                            type_name,
-                            variant_name,
-                            v.fields.len()
-                        ),
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "variant-arity-mismatch",
+                    span,
+                    format!(
+                        "variant `{}.{}` expects {} argument(s)",
+                        type_name,
+                        variant_name,
+                        v.fields.len()
                     ),
-                );
+                ));
             }
             ret_ty
         } else {
@@ -1804,6 +2939,7 @@ impl Checker {
     fn check_call_expr(
         &mut self,
         callee: &Expr,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
         expected: Option<&Type>,
@@ -1813,6 +2949,9 @@ impl Checker {
             ExprKind::Ident(name) => {
                 let ret_ty = match name.as_str() {
                     "assert" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("assert", 0, type_args.len(), call_span);
+                        }
                         if self.expect_arg_count("assert", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Bool));
                             self.expect_type(
@@ -1827,6 +2966,9 @@ impl Checker {
                         Type::Unit
                     }
                     "assert_eq" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("assert_eq", 0, type_args.len(), call_span);
+                        }
                         if self.expect_arg_count("assert_eq", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], None);
                             let t1 = self.check_expr(&args[1], Some(&t0));
@@ -1841,7 +2983,22 @@ impl Checker {
                         }
                         Type::Unit
                     }
+                    "Int32" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Int32", 0, type_args.len(), call_span);
+                        }
+                        self.check_int32_literal_ctor(args, call_span)
+                    }
+                    "Byte" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Byte", 0, type_args.len(), call_span);
+                        }
+                        self.check_byte_literal_ctor(args, call_span)
+                    }
                     "Some" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Some", 0, type_args.len(), call_span);
+                        }
                         let inner_exp = match expected {
                             Some(Type::Option(inner)) => Some(inner.as_ref()),
                             _ => None,
@@ -1849,7 +3006,12 @@ impl Checker {
                         if self.expect_arg_count("Some", 1, args.len(), call_span) {
                             let t = self.check_expr(&args[0], inner_exp);
                             if let Some(exp) = inner_exp {
-                                self.expect_type(&t, exp, args[0].span, "`Some` payload type mismatch");
+                                self.expect_type(
+                                    &t,
+                                    exp,
+                                    args[0].span,
+                                    "`Some` payload type mismatch",
+                                );
                                 Type::Option(Box::new(exp.clone()))
                             } else {
                                 Type::Option(Box::new(t))
@@ -1859,14 +3021,36 @@ impl Checker {
                             Type::Option(Box::new(Type::Unknown))
                         }
                     }
-                    "Ok" => self.check_result_ctor("Ok", true, args, call_span, expected),
-                    "Err" => self.check_result_ctor("Err", false, args, call_span, expected),
+                    "Ok" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Ok", 0, type_args.len(), call_span);
+                        }
+                        self.check_result_ctor("Ok", true, args, call_span, expected)
+                    }
+                    "Err" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Err", 0, type_args.len(), call_span);
+                        }
+                        self.check_result_ctor("Err", false, args, call_span, expected)
+                    }
                     _ if self.checked.type_aliases.contains_key(name) => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity(name, 0, type_args.len(), call_span);
+                        }
                         self.check_refined_constructor(name, args, call_span)
                     }
                     _ if self.checked.functions.contains_key(name) => {
                         let sig = self.checked.functions.get(name).unwrap().clone();
-                        self.check_user_fn_call(&sig, args, call_span, in_error_handler)
+                        self.check_sig_call(
+                            &sig,
+                            &[],
+                            &HashMap::new(),
+                            type_args,
+                            args,
+                            call_span,
+                            expected,
+                            in_error_handler,
+                        )
                     }
                     _ => {
                         self.check_args_fallback(args);
@@ -1884,10 +3068,19 @@ impl Checker {
             }
 
             ExprKind::Field { base, name: method } => {
-                // Static namespace / type / enum / error calls when `base` is not a local variable
+                // Static namespace / type / enum / error / associated function calls
                 if let ExprKind::Ident(ns) = &base.kind {
                     if !self.is_var_in_scope(ns) {
-                        if let Some(ty) = self.try_check_static_call(ns, base.span, method, args, call_span, expected) {
+                        if let Some(ty) = self.try_check_static_call(
+                            ns,
+                            base.span,
+                            method,
+                            type_args,
+                            args,
+                            call_span,
+                            expected,
+                            in_error_handler,
+                        ) {
                             self.record_node_type(callee.span, &ty);
                             return ty;
                         }
@@ -1896,7 +3089,16 @@ impl Checker {
 
                 // Value method call
                 let base_ty = self.check_expr(base, None);
-                let ret_ty = self.check_method_call(base, &base_ty, method, args, call_span);
+                let ret_ty = self.check_method_call(
+                    base,
+                    &base_ty,
+                    method,
+                    type_args,
+                    args,
+                    call_span,
+                    expected,
+                    in_error_handler,
+                );
                 self.record_node_type(callee.span, &ret_ty);
                 ret_ty
             }
@@ -1913,6 +3115,104 @@ impl Checker {
                 Type::Unknown
             }
         }
+    }
+
+    fn check_int32_literal_ctor(&mut self, args: &[Expr], call_span: Span) -> Type {
+        if !self.expect_arg_count("Int32", 1, args.len(), call_span) {
+            self.check_args_fallback(args);
+            return Type::Int32;
+        }
+        let arg = &args[0];
+        let arg_ty = self.check_expr(arg, Some(&Type::Int));
+        if !self.types_compatible(&arg_ty, &Type::Int) {
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "type-mismatch",
+                arg.span,
+                format!(
+                    "`Int32` constructor expects an `Int` literal, found `{}`",
+                    arg_ty.display_name()
+                ),
+            ));
+            return Type::Int32;
+        }
+        if let Some(val) = Self::eval_const_int(arg) {
+            if !(-2_147_483_648i64..=2_147_483_647i64).contains(&val) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0301",
+                        "refinement-failed",
+                        call_span,
+                        format!(
+                            "compile-time check failed: `{}` is outside `Int32` range `-2147483648..=2147483647`",
+                            val
+                        ),
+                    )
+                    .with_hint("`Int32` requires a value in `-2147483648..=2147483647`"),
+                );
+            }
+        } else {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0302",
+                    "runtime-refinement-requires-parse",
+                    call_span,
+                    "cannot construct `Int32` from non-literal expression",
+                )
+                .with_hint("use `Int32.from_int(x)` or `Int32.parse(s)`")
+                .with_fix("Int32.from_int(...)"),
+            );
+        }
+        Type::Int32
+    }
+
+    fn check_byte_literal_ctor(&mut self, args: &[Expr], call_span: Span) -> Type {
+        if !self.expect_arg_count("Byte", 1, args.len(), call_span) {
+            self.check_args_fallback(args);
+            return Type::Byte;
+        }
+        let arg = &args[0];
+        let arg_ty = self.check_expr(arg, Some(&Type::Int));
+        if !self.types_compatible(&arg_ty, &Type::Int) {
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "type-mismatch",
+                arg.span,
+                format!(
+                    "`Byte` constructor expects an `Int` literal, found `{}`",
+                    arg_ty.display_name()
+                ),
+            ));
+            return Type::Byte;
+        }
+        if let Some(val) = Self::eval_const_int(arg) {
+            if !(0i64..=255i64).contains(&val) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0301",
+                        "refinement-failed",
+                        call_span,
+                        format!(
+                            "compile-time check failed: `{}` is outside `Byte` range `0..=255`",
+                            val
+                        ),
+                    )
+                    .with_hint("`Byte` requires a value in `0..=255`"),
+                );
+            }
+        } else {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0302",
+                    "runtime-refinement-requires-parse",
+                    call_span,
+                    "cannot construct `Byte` from non-literal expression",
+                )
+                .with_hint("use `Byte.from_int(x)`")
+                .with_fix("Byte.from_int(...)"),
+            );
+        }
+        Type::Byte
     }
 
     fn check_result_ctor(
@@ -1954,25 +3254,133 @@ impl Checker {
         }
     }
 
-    fn check_user_fn_call(
+    #[allow(clippy::too_many_arguments)]
+    fn check_sig_call(
         &mut self,
         sig: &FnSig,
+        extra_type_params: &[(String, Option<String>)],
+        initial_subst: &HashMap<String, Type>,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
+        expected: Option<&Type>,
         in_error_handler: bool,
     ) -> Type {
-        if self.expect_arg_count(&sig.name, sig.params.len(), args.len(), call_span) {
-            for (arg, (pname, pty)) in args.iter().zip(sig.params.iter()) {
-                let arg_ty = self.check_expr(arg, Some(pty));
-                self.expect_type(
-                    &arg_ty,
-                    pty,
-                    arg.span,
-                    &format!("argument `{}` to `{}` has wrong type", pname, sig.name),
-                );
+        let mut combined_tps = Vec::with_capacity(extra_type_params.len() + sig.type_params.len());
+        combined_tps.extend(extra_type_params.iter().cloned());
+        combined_tps.extend(sig.type_params.iter().cloned());
+
+        let mut subst = initial_subst.clone();
+
+        if combined_tps.is_empty() {
+            if !type_args.is_empty() {
+                self.expect_type_arity(&sig.name, 0, type_args.len(), call_span);
+            }
+            if self.expect_arg_count(&sig.name, sig.params.len(), args.len(), call_span) {
+                for (arg, (pname, pty)) in args.iter().zip(sig.params.iter()) {
+                    let expected_p = Self::subst_type(pty, &subst);
+                    let arg_ty = self.check_expr(arg, Some(&expected_p));
+                    self.expect_type(
+                        &arg_ty,
+                        &expected_p,
+                        arg.span,
+                        &format!("argument `{}` to `{}` has wrong type", pname, sig.name),
+                    );
+                }
+            } else {
+                self.check_args_fallback(args);
+            }
+        } else if !type_args.is_empty() {
+            let mut concrete_args = Vec::new();
+            if self.expect_type_arity(&sig.name, combined_tps.len(), type_args.len(), call_span) {
+                for ta in type_args {
+                    concrete_args.push(self.resolve_type_expr(ta));
+                }
+                self.flush_bound_checks();
+                self.check_trait_bounds(&combined_tps, &concrete_args, call_span);
+                self.record_generic_call(call_span, concrete_args.clone());
+            } else {
+                concrete_args = vec![Type::Unknown; combined_tps.len()];
+            }
+            for ((tp, _), ct) in combined_tps.iter().zip(concrete_args.iter()) {
+                subst.insert(tp.clone(), ct.clone());
+            }
+            if self.expect_arg_count(&sig.name, sig.params.len(), args.len(), call_span) {
+                for (arg, (pname, pty)) in args.iter().zip(sig.params.iter()) {
+                    let expected_p = Self::subst_type(pty, &subst);
+                    let arg_ty = self.check_expr(arg, Some(&expected_p));
+                    self.expect_type(
+                        &arg_ty,
+                        &expected_p,
+                        arg.span,
+                        &format!("argument `{}` to `{}` has wrong type", pname, sig.name),
+                    );
+                }
+            } else {
+                self.check_args_fallback(args);
             }
         } else {
-            self.check_args_fallback(args);
+            // Infer type arguments from args & expected return type
+            let mut arg_types = Vec::new();
+            let arity_ok = self.expect_arg_count(&sig.name, sig.params.len(), args.len(), call_span);
+            if arity_ok {
+                for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
+                    let partial_p = Self::subst_type(pty, &subst);
+                    let hint = if Self::has_unresolved_type_param(&partial_p) {
+                        None
+                    } else {
+                        Some(&partial_p)
+                    };
+                    let arg_ty = self.check_expr(arg, hint);
+                    self.unify_type(pty, &arg_ty, &mut subst);
+                    arg_types.push(arg_ty);
+                }
+            } else {
+                self.check_args_fallback(args);
+            }
+
+            if let Some(exp_ret) = expected {
+                self.unify_type(&sig.ret, exp_ret, &mut subst);
+            }
+
+            let mut concrete_args = Vec::with_capacity(combined_tps.len());
+            for (tp, _) in &combined_tps {
+                if let Some(t) = subst.get(tp) {
+                    concrete_args.push(t.clone());
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "cannot-infer-type",
+                        call_span,
+                        format!(
+                            "cannot infer type argument `{}` for `{}`",
+                            tp, sig.name
+                        ),
+                    ));
+                    concrete_args.push(Type::Unknown);
+                }
+            }
+
+            self.check_trait_bounds(&combined_tps, &concrete_args, call_span);
+            self.record_generic_call(call_span, concrete_args.clone());
+
+            for ((tp, _), ct) in combined_tps.iter().zip(concrete_args.iter()) {
+                subst.insert(tp.clone(), ct.clone());
+            }
+
+            if arity_ok {
+                for ((arg, (pname, pty)), arg_ty) in
+                    args.iter().zip(sig.params.iter()).zip(arg_types.iter())
+                {
+                    let expected_p = Self::subst_type(pty, &subst);
+                    self.expect_type(
+                        arg_ty,
+                        &expected_p,
+                        arg.span,
+                        &format!("argument `{}` to `{}` has wrong type", pname, sig.name),
+                    );
+                }
+            }
         }
 
         for cap in &sig.uses {
@@ -1984,7 +3392,8 @@ impl Checker {
         }
 
         if let Some(err_ty) = &sig.err {
-            self.record_node_error(call_span, err_ty);
+            let resolved_err = Self::subst_type(err_ty, &subst);
+            self.record_node_error(call_span, &resolved_err);
             if !in_error_handler {
                 self.diags.push(
                     Diagnostic::error(
@@ -1994,7 +3403,7 @@ impl Checker {
                         format!(
                             "unhandled fallible call to `{}` (can fail with `{}`)",
                             sig.name,
-                            err_ty.display_name()
+                            resolved_err.display_name()
                         ),
                     )
                     .with_hint("use `?` to propagate, `catch e { ... }` to handle, or `?? fallback`"),
@@ -2002,21 +3411,27 @@ impl Checker {
             }
         }
 
-        sig.ret.clone()
+        Self::subst_type(&sig.ret, &subst)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_check_static_call(
         &mut self,
         ns: &str,
         ns_span: Span,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
         expected: Option<&Type>,
+        in_error_handler: bool,
     ) -> Option<Type> {
         match ns {
             "Io" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Io.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "println" | "print" | "eprintln" => {
                         self.require_capability(
@@ -2024,7 +3439,8 @@ impl Checker {
                             call_span,
                             &format!("`Io.{}` requires capability `Io`", method),
                         );
-                        if self.expect_arg_count(&format!("Io.{}", method), 1, args.len(), call_span) {
+                        if self.expect_arg_count(&format!("Io.{}", method), 1, args.len(), call_span)
+                        {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
                             self.expect_type(
                                 &ty,
@@ -2052,6 +3468,9 @@ impl Checker {
 
             "Clock" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Clock.{}", method), 0, type_args.len(), call_span);
+                }
                 if method == "now_ms" {
                     self.require_capability(
                         "Clock",
@@ -2076,19 +3495,35 @@ impl Checker {
 
             "Env" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Env.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "get" => {
-                        self.require_capability("Env", call_span, "`Env.get` requires capability `Env`");
+                        self.require_capability(
+                            "Env",
+                            call_span,
+                            "`Env.get` requires capability `Env`",
+                        );
                         if self.expect_arg_count("Env.get", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Env.get` expects `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Env.get` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Option(Box::new(Type::Str)))
                     }
                     "args" => {
-                        self.require_capability("Env", call_span, "`Env.args` requires capability `Env`");
+                        self.require_capability(
+                            "Env",
+                            call_span,
+                            "`Env.args` requires capability `Env`",
+                        );
                         if !self.expect_arg_count("Env.args", 0, args.len(), call_span) {
                             self.check_args_fallback(args);
                         }
@@ -2109,34 +3544,69 @@ impl Checker {
 
             "Fs" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Fs.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "read_to_str" => {
-                        self.require_capability("Fs", call_span, "`Fs.read_to_str` requires capability `Fs`");
+                        self.require_capability(
+                            "Fs",
+                            call_span,
+                            "`Fs.read_to_str` requires capability `Fs`",
+                        );
                         if self.expect_arg_count("Fs.read_to_str", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Fs.read_to_str` expects path `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Fs.read_to_str` expects path `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str)))
                     }
                     "write_str" => {
-                        self.require_capability("Fs", call_span, "`Fs.write_str` requires capability `Fs`");
+                        self.require_capability(
+                            "Fs",
+                            call_span,
+                            "`Fs.write_str` requires capability `Fs`",
+                        );
                         if self.expect_arg_count("Fs.write_str", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Fs.write_str` expects path `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Fs.write_str` expects path `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Fs.write_str` expects content `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Fs.write_str` expects content `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Result(Box::new(Type::Unit), Box::new(Type::Str)))
                     }
                     "exists" => {
-                        self.require_capability("Fs", call_span, "`Fs.exists` requires capability `Fs`");
+                        self.require_capability(
+                            "Fs",
+                            call_span,
+                            "`Fs.exists` requires capability `Fs`",
+                        );
                         if self.expect_arg_count("Fs.exists", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Fs.exists` expects path `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Fs.exists` expects path `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2155,15 +3625,277 @@ impl Checker {
                 }
             }
 
+            "Net" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Net.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "http_get" => {
+                        self.require_capability(
+                            "Net",
+                            call_span,
+                            "`Net.http_get` requires capability `Net`",
+                        );
+                        if self.expect_arg_count("Net.http_get", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Net.http_get` expects URL `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str)))
+                    }
+                    "http_post" => {
+                        self.require_capability(
+                            "Net",
+                            call_span,
+                            "`Net.http_post` requires capability `Net`",
+                        );
+                        if self.expect_arg_count("Net.http_post", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Net.http_post` expects URL `Str`",
+                            );
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Net.http_post` expects body `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str)))
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Net` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
+                }
+            }
+
+            "Json" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                match method {
+                    "encode" => {
+                        if !type_args.is_empty() {
+                            self.expect_type_arity("Json.encode", 0, type_args.len(), call_span);
+                        }
+                        if self.expect_arg_count("Json.encode", 1, args.len(), call_span) {
+                            let val_ty = self.check_expr(&args[0], None);
+                            if val_ty != Type::Unknown {
+                                let mut visited = HashSet::new();
+                                if !self.is_valid_json_type(&val_ty, &mut visited) {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0204",
+                                        "invalid-json-type",
+                                        args[0].span,
+                                        format!(
+                                            "`Json.encode` requires a concrete JSON-serializable type, found `{}`",
+                                            val_ty.display_name()
+                                        ),
+                                    ));
+                                } else {
+                                    self.checked.json_types.insert(val_ty);
+                                }
+                            }
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Str)
+                    }
+                    "decode" => {
+                        let target_ty = if self.expect_type_arity(
+                            "Json.decode",
+                            1,
+                            type_args.len(),
+                            call_span,
+                        ) {
+                            let t = self.resolve_type_expr(&type_args[0]);
+                            self.flush_bound_checks();
+                            if t != Type::Unknown {
+                                let mut visited = HashSet::new();
+                                if !self.is_valid_json_type(&t, &mut visited) {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0204",
+                                        "invalid-json-type",
+                                        type_args[0].span(),
+                                        format!(
+                                            "`Json.decode` requires a concrete JSON-deserializable type, found `{}`",
+                                            t.display_name()
+                                        ),
+                                    ));
+                                } else {
+                                    self.checked.json_types.insert(t.clone());
+                                }
+                            }
+                            self.record_generic_call(call_span, vec![t.clone()]);
+                            t
+                        } else {
+                            Type::Unknown
+                        };
+
+                        if self.expect_arg_count("Json.decode", 1, args.len(), call_span) {
+                            let raw_ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &raw_ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Json.decode` expects `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(target_ty), Box::new(Type::Str)))
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Json` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
+                }
+            }
+
+            "Map" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if method == "new" {
+                    if !self.expect_arg_count("Map.new", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    let (k_ty, v_ty) = if !type_args.is_empty() {
+                        if self.expect_type_arity("Map.new", 2, type_args.len(), call_span) {
+                            let k = self.resolve_type_expr(&type_args[0]);
+                            let v = self.resolve_type_expr(&type_args[1]);
+                            self.flush_bound_checks();
+                            self.record_generic_call(call_span, vec![k.clone(), v.clone()]);
+                            (k, v)
+                        } else {
+                            (Type::Unknown, Type::Unknown)
+                        }
+                    } else if let Some(Type::Map(k, v)) = expected {
+                        self.record_generic_call(
+                            call_span,
+                            vec![k.as_ref().clone(), v.as_ref().clone()],
+                        );
+                        (k.as_ref().clone(), v.as_ref().clone())
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0204",
+                                "cannot-infer-type",
+                                call_span,
+                                "cannot infer type arguments for `Map.new()`",
+                            )
+                            .with_hint(
+                                "specify `Map.new[K, V]()` or annotate `let m: Map[K, V] = Map.new()`",
+                            ),
+                        );
+                        (Type::Unknown, Type::Unknown)
+                    };
+                    Some(Type::Map(Box::new(k_ty), Box::new(v_ty)))
+                } else {
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-method",
+                        call_span,
+                        format!("`Map` has no static method `{}`", method),
+                    ));
+                    Some(Type::Unknown)
+                }
+            }
+
+            "Set" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if method == "new" {
+                    if !self.expect_arg_count("Set.new", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    let elem_ty = if !type_args.is_empty() {
+                        if self.expect_type_arity("Set.new", 1, type_args.len(), call_span) {
+                            let t = self.resolve_type_expr(&type_args[0]);
+                            self.flush_bound_checks();
+                            self.record_generic_call(call_span, vec![t.clone()]);
+                            t
+                        } else {
+                            Type::Unknown
+                        }
+                    } else if let Some(Type::Set(t)) = expected {
+                        self.record_generic_call(call_span, vec![t.as_ref().clone()]);
+                        t.as_ref().clone()
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0204",
+                                "cannot-infer-type",
+                                call_span,
+                                "cannot infer type argument for `Set.new()`",
+                            )
+                            .with_hint(
+                                "specify `Set.new[T]()` or annotate `let s: Set[T] = Set.new()`",
+                            ),
+                        );
+                        Type::Unknown
+                    };
+                    Some(Type::Set(Box::new(elem_ty)))
+                } else {
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-method",
+                        call_span,
+                        format!("`Set` has no static method `{}`", method),
+                    ));
+                    Some(Type::Unknown)
+                }
+            }
+
             "Rand" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Rand.{}", method), 0, type_args.len(), call_span);
+                }
                 if method == "int" {
-                    self.require_capability("Rand", call_span, "`Rand.int` requires capability `Rand`");
+                    self.require_capability(
+                        "Rand",
+                        call_span,
+                        "`Rand.int` requires capability `Rand`",
+                    );
                     if self.expect_arg_count("Rand.int", 2, args.len(), call_span) {
                         let t0 = self.check_expr(&args[0], Some(&Type::Int));
-                        self.expect_type(&t0, &Type::Int, args[0].span, "`Rand.int` min must be `Int`");
+                        self.expect_type(
+                            &t0,
+                            &Type::Int,
+                            args[0].span,
+                            "`Rand.int` min must be `Int`",
+                        );
                         let t1 = self.check_expr(&args[1], Some(&Type::Int));
-                        self.expect_type(&t1, &Type::Int, args[1].span, "`Rand.int` max must be `Int`");
+                        self.expect_type(
+                            &t1,
+                            &Type::Int,
+                            args[1].span,
+                            "`Rand.int` max must be `Int`",
+                        );
                     } else {
                         self.check_args_fallback(args);
                     }
@@ -2182,11 +3914,19 @@ impl Checker {
 
             "Int" => {
                 self.record_node_type(ns_span, &Type::Int);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Int.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "to_str" => {
                         if self.expect_arg_count("Int.to_str", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Int));
-                            self.expect_type(&ty, &Type::Int, args[0].span, "`Int.to_str` expects `Int`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Int,
+                                args[0].span,
+                                "`Int.to_str` expects `Int`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2195,7 +3935,12 @@ impl Checker {
                     "abs" => {
                         if self.expect_arg_count("Int.abs", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Int));
-                            self.expect_type(&ty, &Type::Int, args[0].span, "`Int.abs` expects `Int`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Int,
+                                args[0].span,
+                                "`Int.abs` expects `Int`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2204,9 +3949,19 @@ impl Checker {
                     "div" => {
                         if self.expect_arg_count("Int.div", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Int));
-                            self.expect_type(&t0, &Type::Int, args[0].span, "`Int.div` dividend must be `Int`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Int,
+                                args[0].span,
+                                "`Int.div` dividend must be `Int`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Int));
-                            self.expect_type(&t1, &Type::Int, args[1].span, "`Int.div` divisor must be `Int`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Int,
+                                args[1].span,
+                                "`Int.div` divisor must be `Int`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2215,27 +3970,195 @@ impl Checker {
                     "parse" => {
                         if self.expect_arg_count("Int.parse", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Int.parse` expects `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Int.parse` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Result(Box::new(Type::Int), Box::new(Type::Str)))
                     }
-                    _ => {
-                        self.check_args_fallback(args);
-                        self.diags.push(Diagnostic::error(
-                            "E0102",
-                            "unknown-method",
-                            call_span,
-                            format!("`Int` has no method `{}`", method),
-                        ));
-                        Some(Type::Unknown)
+                    _ => self.try_check_impl_associated_call(
+                        ns,
+                        method,
+                        type_args,
+                        args,
+                        call_span,
+                        expected,
+                        in_error_handler,
+                    ),
+                }
+            }
+
+            "Int32" => {
+                self.record_node_type(ns_span, &Type::Int32);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(
+                        &format!("Int32.{}", method),
+                        0,
+                        type_args.len(),
+                        call_span,
+                    );
+                }
+                match method {
+                    "from_int" => {
+                        if self.expect_arg_count("Int32.from_int", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Int));
+                            self.expect_type(
+                                &ty,
+                                &Type::Int,
+                                args[0].span,
+                                "`Int32.from_int` expects `Int`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Int32)
                     }
+                    "to_int" => {
+                        if self.expect_arg_count("Int32.to_int", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Int32));
+                            self.expect_type(
+                                &ty,
+                                &Type::Int32,
+                                args[0].span,
+                                "`Int32.to_int` expects `Int32`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Int)
+                    }
+                    "to_str" => {
+                        if self.expect_arg_count("Int32.to_str", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Int32));
+                            self.expect_type(
+                                &ty,
+                                &Type::Int32,
+                                args[0].span,
+                                "`Int32.to_str` expects `Int32`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Str)
+                    }
+                    "parse" => {
+                        if self.expect_arg_count("Int32.parse", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Int32.parse` expects `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Int32), Box::new(Type::Str)))
+                    }
+                    _ => self
+                        .try_check_impl_associated_call(
+                            ns,
+                            method,
+                            type_args,
+                            args,
+                            call_span,
+                            expected,
+                            in_error_handler,
+                        )
+                        .or_else(|| {
+                            self.check_args_fallback(args);
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-method",
+                                call_span,
+                                format!("`Int32` has no method `{}`", method),
+                            ));
+                            Some(Type::Unknown)
+                        }),
+                }
+            }
+
+            "Byte" => {
+                self.record_node_type(ns_span, &Type::Byte);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Byte.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "from_int" => {
+                        if self.expect_arg_count("Byte.from_int", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Int));
+                            self.expect_type(
+                                &ty,
+                                &Type::Int,
+                                args[0].span,
+                                "`Byte.from_int` expects `Int`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Byte)
+                    }
+                    "to_int" => {
+                        if self.expect_arg_count("Byte.to_int", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Byte));
+                            self.expect_type(
+                                &ty,
+                                &Type::Byte,
+                                args[0].span,
+                                "`Byte.to_int` expects `Byte`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Int)
+                    }
+                    "to_str" => {
+                        if self.expect_arg_count("Byte.to_str", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Byte));
+                            self.expect_type(
+                                &ty,
+                                &Type::Byte,
+                                args[0].span,
+                                "`Byte.to_str` expects `Byte`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Str)
+                    }
+                    _ => self
+                        .try_check_impl_associated_call(
+                            ns,
+                            method,
+                            type_args,
+                            args,
+                            call_span,
+                            expected,
+                            in_error_handler,
+                        )
+                        .or_else(|| {
+                            self.check_args_fallback(args);
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-method",
+                                call_span,
+                                format!("`Byte` has no method `{}`", method),
+                            ));
+                            Some(Type::Unknown)
+                        }),
                 }
             }
 
             "Float" => {
                 self.record_node_type(ns_span, &Type::Float);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Float.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "from_int" => {
                         if self.expect_arg_count("Float.from_int", 1, args.len(), call_span) {
@@ -2265,48 +4188,85 @@ impl Checker {
                         }
                         Some(Type::Str)
                     }
-                    _ => {
-                        self.check_args_fallback(args);
-                        self.diags.push(Diagnostic::error(
-                            "E0102",
-                            "unknown-method",
+                    _ => self
+                        .try_check_impl_associated_call(
+                            ns,
+                            method,
+                            type_args,
+                            args,
                             call_span,
-                            format!("`Float` has no method `{}`", method),
-                        ));
-                        Some(Type::Unknown)
-                    }
+                            expected,
+                            in_error_handler,
+                        )
+                        .or_else(|| {
+                            self.check_args_fallback(args);
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-method",
+                                call_span,
+                                format!("`Float` has no method `{}`", method),
+                            ));
+                            Some(Type::Unknown)
+                        }),
                 }
             }
 
             "Bool" => {
                 self.record_node_type(ns_span, &Type::Bool);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Bool.{}", method), 0, type_args.len(), call_span);
+                }
                 if method == "to_str" {
                     if self.expect_arg_count("Bool.to_str", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Bool));
-                        self.expect_type(&ty, &Type::Bool, args[0].span, "`Bool.to_str` expects `Bool`");
+                        self.expect_type(
+                            &ty,
+                            &Type::Bool,
+                            args[0].span,
+                            "`Bool.to_str` expects `Bool`",
+                        );
                     } else {
                         self.check_args_fallback(args);
                     }
                     Some(Type::Str)
                 } else {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
+                    self.try_check_impl_associated_call(
+                        ns,
+                        method,
+                        type_args,
+                        args,
                         call_span,
-                        format!("`Bool` has no method `{}`", method),
-                    ));
-                    Some(Type::Unknown)
+                        expected,
+                        in_error_handler,
+                    )
+                    .or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Bool` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    })
                 }
             }
 
             "Str" => {
                 self.record_node_type(ns_span, &Type::Str);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Str.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "len" => {
                         if self.expect_arg_count("Str.len", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Str.len` expects `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.len` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2315,9 +4275,19 @@ impl Checker {
                     "contains" => {
                         if self.expect_arg_count("Str.contains", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.contains` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.contains` expects `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.contains` expects `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Str.contains` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2326,7 +4296,12 @@ impl Checker {
                     "trim" => {
                         if self.expect_arg_count("Str.trim", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&ty, &Type::Str, args[0].span, "`Str.trim` expects `Str`");
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.trim` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2335,9 +4310,19 @@ impl Checker {
                     "concat" => {
                         if self.expect_arg_count("Str.concat", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.concat` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.concat` expects `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.concat` expects `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Str.concat` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2346,7 +4331,12 @@ impl Checker {
                     "lines" => {
                         if self.expect_arg_count("Str.lines", 1, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.lines` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.lines` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2355,9 +4345,19 @@ impl Checker {
                     "split" => {
                         if self.expect_arg_count("Str.split", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.split` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.split` expects `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.split` expects `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Str.split` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2366,9 +4366,19 @@ impl Checker {
                     "starts_with" => {
                         if self.expect_arg_count("Str.starts_with", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.starts_with` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.starts_with` expects `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.starts_with` expects `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Str.starts_with` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
@@ -2377,31 +4387,59 @@ impl Checker {
                     "replace" => {
                         if self.expect_arg_count("Str.replace", 3, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
-                            self.expect_type(&t0, &Type::Str, args[0].span, "`Str.replace` expects `Str`");
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`Str.replace` expects `Str`",
+                            );
                             let t1 = self.check_expr(&args[1], Some(&Type::Str));
-                            self.expect_type(&t1, &Type::Str, args[1].span, "`Str.replace` expects `Str`");
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Str.replace` expects `Str`",
+                            );
                             let t2 = self.check_expr(&args[2], Some(&Type::Str));
-                            self.expect_type(&t2, &Type::Str, args[2].span, "`Str.replace` expects `Str`");
+                            self.expect_type(
+                                &t2,
+                                &Type::Str,
+                                args[2].span,
+                                "`Str.replace` expects `Str`",
+                            );
                         } else {
                             self.check_args_fallback(args);
                         }
                         Some(Type::Str)
                     }
-                    _ => {
-                        self.check_args_fallback(args);
-                        self.diags.push(Diagnostic::error(
-                            "E0102",
-                            "unknown-method",
+                    _ => self
+                        .try_check_impl_associated_call(
+                            ns,
+                            method,
+                            type_args,
+                            args,
                             call_span,
-                            format!("`Str` has no method `{}`", method),
-                        ));
-                        Some(Type::Unknown)
-                    }
+                            expected,
+                            in_error_handler,
+                        )
+                        .or_else(|| {
+                            self.check_args_fallback(args);
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-method",
+                                call_span,
+                                format!("`Str` has no method `{}`", method),
+                            ));
+                            Some(Type::Unknown)
+                        }),
                 }
             }
 
             "Option" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Option.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
                     "Some" => {
                         let inner_exp = match expected {
@@ -2411,7 +4449,12 @@ impl Checker {
                         if self.expect_arg_count("Option.Some", 1, args.len(), call_span) {
                             let t = self.check_expr(&args[0], inner_exp);
                             if let Some(exp) = inner_exp {
-                                self.expect_type(&t, exp, args[0].span, "`Option.Some` payload mismatch");
+                                self.expect_type(
+                                    &t,
+                                    exp,
+                                    args[0].span,
+                                    "`Option.Some` payload mismatch",
+                                );
                                 Some(Type::Option(Box::new(exp.clone())))
                             } else {
                                 Some(Type::Option(Box::new(t)))
@@ -2422,14 +4465,23 @@ impl Checker {
                         }
                     }
                     "is_some" | "is_none" => {
-                        if self.expect_arg_count(&format!("Option.{}", method), 1, args.len(), call_span) {
+                        if self.expect_arg_count(
+                            &format!("Option.{}", method),
+                            1,
+                            args.len(),
+                            call_span,
+                        ) {
                             let ty = self.check_expr(&args[0], None);
                             if !matches!(ty, Type::Option(_) | Type::Unknown) {
                                 self.diags.push(Diagnostic::error(
                                     "E0204",
                                     "type-mismatch",
                                     args[0].span,
-                                    format!("`Option.{}` expects `Option[T]`, found `{}`", method, ty.display_name()),
+                                    format!(
+                                        "`Option.{}` expects `Option[T]`, found `{}`",
+                                        method,
+                                        ty.display_name()
+                                    ),
                                 ));
                             }
                         } else {
@@ -2461,7 +4513,10 @@ impl Checker {
                                         "E0204",
                                         "type-mismatch",
                                         args[0].span,
-                                        format!("`Option.unwrap_or` expects `Option[T]`, found `{}`", other.display_name()),
+                                        format!(
+                                            "`Option.unwrap_or` expects `Option[T]`, found `{}`",
+                                            other.display_name()
+                                        ),
                                     ));
                                     Some(Type::Unknown)
                                 }
@@ -2486,9 +4541,24 @@ impl Checker {
 
             "Result" => {
                 self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Result.{}", method), 0, type_args.len(), call_span);
+                }
                 match method {
-                    "Ok" => Some(self.check_result_ctor("Result.Ok", true, args, call_span, expected)),
-                    "Err" => Some(self.check_result_ctor("Result.Err", false, args, call_span, expected)),
+                    "Ok" => Some(self.check_result_ctor(
+                        "Result.Ok",
+                        true,
+                        args,
+                        call_span,
+                        expected,
+                    )),
+                    "Err" => Some(self.check_result_ctor(
+                        "Result.Err",
+                        false,
+                        args,
+                        call_span,
+                        expected,
+                    )),
                     _ => {
                         self.check_args_fallback(args);
                         self.diags.push(Diagnostic::error(
@@ -2502,6 +4572,52 @@ impl Checker {
                 }
             }
 
+            _ if self.active_type_params.contains_key(ns) => {
+                let bound = self.active_type_params.get(ns).cloned().flatten();
+                self.record_node_type(ns_span, &Type::TypeParam(ns.to_string()));
+                if let Some(trait_name) = bound {
+                    if let Some(tinfo) = self.checked.traits.get(&trait_name).cloned() {
+                        if let Some(sig) = tinfo.methods.iter().find(|m| m.name == method) {
+                            if sig.self_mode.is_some() {
+                                self.check_args_fallback(args);
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "method-requires-receiver",
+                                    call_span,
+                                    format!(
+                                        "`{}.{}` takes `self` and must be called on a value",
+                                        ns, method
+                                    ),
+                                ));
+                                return Some(Type::Unknown);
+                            }
+                            let mut subst = HashMap::new();
+                            subst.insert("Self".into(), Type::TypeParam(ns.to_string()));
+                            let ret = self.check_sig_call(
+                                sig,
+                                &[],
+                                &subst,
+                                type_args,
+                                args,
+                                call_span,
+                                expected,
+                                in_error_handler,
+                            );
+                            self.record_method_target(call_span, ns, method);
+                            return Some(ret);
+                        }
+                    }
+                }
+                self.check_args_fallback(args);
+                self.diags.push(Diagnostic::error(
+                    "E0102",
+                    "unknown-method",
+                    call_span,
+                    format!("type parameter `{}` has no associated function `{}`", ns, method),
+                ));
+                Some(Type::Unknown)
+            }
+
             _ if self.checked.type_aliases.contains_key(ns) => {
                 let target_ty = {
                     let info = self.checked.type_aliases.get(ns).unwrap();
@@ -2513,6 +4629,9 @@ impl Checker {
                 };
                 self.record_node_type(ns_span, &target_ty);
                 if method == "parse" {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity(&format!("{}.parse", ns), 0, type_args.len(), call_span);
+                    }
                     let base_ty = self.checked.type_aliases.get(ns).unwrap().base.clone();
                     if self.expect_arg_count(&format!("{}.parse", ns), 1, args.len(), call_span) {
                         let arg_ty = self.check_expr(&args[0], Some(&base_ty));
@@ -2526,13 +4645,50 @@ impl Checker {
                         self.check_args_fallback(args);
                     }
                     Some(Type::Result(Box::new(target_ty), Box::new(Type::Str)))
+                } else if let Some(ret) = self.try_check_impl_associated_call(
+                    ns,
+                    method,
+                    type_args,
+                    args,
+                    call_span,
+                    expected,
+                    in_error_handler,
+                ) {
+                    Some(ret)
                 } else {
                     self.check_args_fallback(args);
                     self.diags.push(Diagnostic::error(
                         "E0102",
                         "unknown-method",
                         call_span,
-                        format!("type `{}` has no method `{}` (did you mean `.parse(...)`?)", ns, method),
+                        format!(
+                            "type `{}` has no method `{}` (did you mean `.parse(...)`?)",
+                            ns, method
+                        ),
+                    ));
+                    Some(Type::Unknown)
+                }
+            }
+
+            _ if self.checked.structs.contains_key(ns) => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if let Some(ret) = self.try_check_impl_associated_call(
+                    ns,
+                    method,
+                    type_args,
+                    args,
+                    call_span,
+                    expected,
+                    in_error_handler,
+                ) {
+                    Some(ret)
+                } else {
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-method",
+                        call_span,
+                        format!("struct `{}` has no associated function `{}`", ns, method),
                     ));
                     Some(Type::Unknown)
                 }
@@ -2540,20 +4696,176 @@ impl Checker {
 
             _ if self.checked.enums.contains_key(ns) => {
                 let info = self.checked.enums.get(ns).unwrap().clone();
-                let ty = Type::Enum(ns.to_string());
-                self.record_node_type(ns_span, &ty);
-                Some(self.check_variant_call(&info, ns, method, args, call_span, ty))
+                if info.variants.iter().any(|v| v.name == method) {
+                    Some(self.check_enum_variant_call(
+                        &info, ns, ns_span, method, type_args, args, call_span, expected,
+                    ))
+                } else if let Some(ret) = self.try_check_impl_associated_call(
+                    ns,
+                    method,
+                    type_args,
+                    args,
+                    call_span,
+                    expected,
+                    in_error_handler,
+                ) {
+                    self.record_node_type(ns_span, &Type::Unit);
+                    Some(ret)
+                } else {
+                    self.record_node_type(ns_span, &Type::Enum(ns.to_string()));
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-variant",
+                        call_span,
+                        format!("`{}` has no variant or method `{}`", ns, method),
+                    ));
+                    Some(Type::Unknown)
+                }
             }
 
             _ if self.checked.errors.contains_key(ns) => {
                 let info = self.checked.errors.get(ns).unwrap().clone();
-                let ty = Type::Error(ns.to_string());
-                self.record_node_type(ns_span, &ty);
-                Some(self.check_variant_call(&info, ns, method, args, call_span, ty))
+                if info.variants.iter().any(|v| v.name == method) {
+                    let ty = Type::Error(ns.to_string());
+                    self.record_node_type(ns_span, &ty);
+                    if !type_args.is_empty() {
+                        self.expect_type_arity(
+                            &format!("{}.{}", ns, method),
+                            0,
+                            type_args.len(),
+                            call_span,
+                        );
+                    }
+                    Some(self.check_variant_call(&info, ns, method, args, call_span, ty))
+                } else if let Some(ret) = self.try_check_impl_associated_call(
+                    ns,
+                    method,
+                    type_args,
+                    args,
+                    call_span,
+                    expected,
+                    in_error_handler,
+                ) {
+                    self.record_node_type(ns_span, &Type::Unit);
+                    Some(ret)
+                } else {
+                    let ty = Type::Error(ns.to_string());
+                    self.record_node_type(ns_span, &ty);
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0102",
+                        "unknown-variant",
+                        call_span,
+                        format!("`{}` has no variant `{}`", ns, method),
+                    ));
+                    Some(Type::Unknown)
+                }
             }
 
             _ => None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_check_impl_associated_call(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        call_span: Span,
+        expected: Option<&Type>,
+        in_error_handler: bool,
+    ) -> Option<Type> {
+        let key = (type_name.to_string(), method.to_string());
+        let sig = self.checked.methods.get(&key)?.clone();
+        if sig.self_mode.is_some() {
+            self.check_args_fallback(args);
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "method-requires-receiver",
+                call_span,
+                format!(
+                    "`{}.{}` takes `self` and must be called on a value",
+                    type_name, method
+                ),
+            ));
+            return Some(Type::Unknown);
+        }
+        let impl_tps = self
+            .method_impl_info
+            .get(&key)
+            .map(|(tps, _)| tps.clone())
+            .unwrap_or_default();
+        let ret = self.check_sig_call(
+            &sig,
+            &impl_tps,
+            &HashMap::new(),
+            type_args,
+            args,
+            call_span,
+            expected,
+            in_error_handler,
+        );
+        self.record_method_target(call_span, type_name, method);
+        Some(ret)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_enum_variant_call(
+        &mut self,
+        info: &EnumInfo,
+        ns: &str,
+        ns_span: Span,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        call_span: Span,
+        expected: Option<&Type>,
+    ) -> Type {
+        if info.type_params.is_empty() {
+            let ty = Type::Enum(ns.to_string());
+            self.record_node_type(ns_span, &ty);
+            if !type_args.is_empty() {
+                self.expect_type_arity(&format!("{}.{}", ns, method), 0, type_args.len(), call_span);
+            }
+            return self.check_variant_call(info, ns, method, args, call_span, ty);
+        }
+
+        let Some(v) = info.variants.iter().find(|v| v.name == method) else {
+            self.record_node_type(ns_span, &Type::Unknown);
+            self.check_args_fallback(args);
+            return Type::Unknown;
+        };
+
+        let synthetic_sig = FnSig {
+            name: format!("{}.{}", ns, method),
+            type_params: info.type_params.clone(),
+            self_mode: None,
+            params: v.fields.clone(),
+            ret: Type::GenericEnum(
+                ns.to_string(),
+                info.type_params
+                    .iter()
+                    .map(|(n, _)| Type::TypeParam(n.clone()))
+                    .collect(),
+            ),
+            err: None,
+            uses: BTreeSet::new(),
+        };
+        let ret_ty = self.check_sig_call(
+            &synthetic_sig,
+            &[],
+            &HashMap::new(),
+            type_args,
+            args,
+            call_span,
+            expected,
+            false,
+        );
+        self.record_node_type(ns_span, &ret_ty);
+        ret_ty
     }
 
     fn check_variant_call(
@@ -2600,23 +4912,89 @@ impl Checker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_method_call(
         &mut self,
         base: &Expr,
         base_ty: &Type,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
+        expected: Option<&Type>,
+        in_error_handler: bool,
     ) -> Type {
+        // User-defined TypeParam with trait bound
+        if let Type::TypeParam(tp_name) = base_ty {
+            let bound = self
+                .active_type_params
+                .get(tp_name)
+                .cloned()
+                .flatten();
+            if let Some(trait_name) = bound {
+                if let Some(trait_info) = self.checked.traits.get(&trait_name).cloned() {
+                    if let Some(sig) = trait_info.methods.iter().find(|m| m.name == method) {
+                        match sig.self_mode {
+                            None => {
+                                self.check_args_fallback(args);
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "associated-fn-not-method",
+                                    call_span,
+                                    format!(
+                                        "`{}.{}` is an associated function, not an instance method",
+                                        trait_name, method
+                                    ),
+                                ));
+                                return Type::Unknown;
+                            }
+                            Some(SelfMode::Mut) => {
+                                self.verify_mutable_receiver(base, method);
+                            }
+                            Some(SelfMode::Borrow) => {}
+                        }
+                        let mut subst = HashMap::new();
+                        subst.insert("Self".into(), Type::TypeParam(tp_name.clone()));
+                        let ret = self.check_sig_call(
+                            sig,
+                            &[],
+                            &subst,
+                            type_args,
+                            args,
+                            call_span,
+                            expected,
+                            in_error_handler,
+                        );
+                        self.record_method_target(call_span, tp_name, method);
+                        return ret;
+                    }
+                }
+            }
+            self.check_args_fallback(args);
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "unknown-method",
+                call_span,
+                format!("type parameter `{}` has no method `{}`", tp_name, method),
+            ));
+            return Type::Unknown;
+        }
+
         match base_ty {
             Type::Str => match method {
                 "len" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.len", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Str.len", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Int
                 }
                 "contains" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.contains", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("Str.contains", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Str));
                         self.expect_type(&ty, &Type::Str, args[0].span, "`contains` expects `Str`");
@@ -2626,12 +5004,18 @@ impl Checker {
                     Type::Bool
                 }
                 "trim" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.trim", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Str.trim", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Str
                 }
                 "concat" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.concat", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("Str.concat", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Str));
                         self.expect_type(&ty, &Type::Str, args[0].span, "`concat` expects `Str`");
@@ -2641,12 +5025,18 @@ impl Checker {
                     Type::Str
                 }
                 "lines" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.lines", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Str.lines", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::List(Box::new(Type::Str))
                 }
                 "split" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.split", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("Str.split", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Str));
                         self.expect_type(&ty, &Type::Str, args[0].span, "`split` expects `Str`");
@@ -2656,15 +5046,26 @@ impl Checker {
                     Type::List(Box::new(Type::Str))
                 }
                 "starts_with" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.starts_with", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("Str.starts_with", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Str));
-                        self.expect_type(&ty, &Type::Str, args[0].span, "`starts_with` expects `Str`");
+                        self.expect_type(
+                            &ty,
+                            &Type::Str,
+                            args[0].span,
+                            "`starts_with` expects `Str`",
+                        );
                     } else {
                         self.check_args_fallback(args);
                     }
                     Type::Bool
                 }
                 "replace" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Str.replace", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("Str.replace", 2, args.len(), call_span) {
                         let t0 = self.check_expr(&args[0], Some(&Type::Str));
                         self.expect_type(&t0, &Type::Str, args[0].span, "`replace` expects `Str`");
@@ -2675,35 +5076,60 @@ impl Checker {
                     }
                     Type::Str
                 }
-                _ => {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
                         call_span,
-                        format!("`Str` has no method `{}`", method),
-                    ));
-                    Type::Unknown
-                }
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Str` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
             },
 
             Type::List(inner) => match method {
                 "len" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("List.len", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("List.len", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Int
                 }
                 "get" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("List.get", 0, type_args.len(), call_span);
+                    }
                     if self.expect_arg_count("List.get", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(&Type::Int));
-                        self.expect_type(&ty, &Type::Int, args[0].span, "`List.get` index must be `Int`");
+                        self.expect_type(
+                            &ty,
+                            &Type::Int,
+                            args[0].span,
+                            "`List.get` index must be `Int`",
+                        );
                     } else {
                         self.check_args_fallback(args);
                     }
                     Type::Option(inner.clone())
                 }
                 "push" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("List.push", 0, type_args.len(), call_span);
+                    }
                     self.verify_mutable_receiver(base, "push");
                     if self.expect_arg_count("List.push", 1, args.len(), call_span) {
                         let ty = self.check_expr(&args[0], Some(inner));
@@ -2730,100 +5156,403 @@ impl Checker {
                 }
             },
 
-            Type::Option(inner) => match method {
-                "is_some" | "is_none" => {
-                    if !self.expect_arg_count(&format!("Option.{}", method), 0, args.len(), call_span) {
-                        self.check_args_fallback(args);
-                    }
-                    Type::Bool
+            Type::Map(k, v) => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Map.{}", method), 0, type_args.len(), call_span);
                 }
-                "unwrap_or" => {
-                    if self.expect_arg_count("Option.unwrap_or", 1, args.len(), call_span) {
-                        let ty = self.check_expr(&args[0], Some(inner));
-                        self.expect_type(
-                            &ty,
-                            inner,
-                            args[0].span,
-                            "`Option.unwrap_or` default value type mismatch",
-                        );
-                    } else {
+                match method {
+                    "set" => {
+                        self.verify_mutable_receiver(base, "set");
+                        if self.expect_arg_count("Map.set", 2, args.len(), call_span) {
+                            let tk = self.check_expr(&args[0], Some(k));
+                            self.expect_type(&tk, k, args[0].span, "`Map.set` key type mismatch");
+                            let tv = self.check_expr(&args[1], Some(v));
+                            self.expect_type(&tv, v, args[1].span, "`Map.set` value type mismatch");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Unit
+                    }
+                    "get" => {
+                        if self.expect_arg_count("Map.get", 1, args.len(), call_span) {
+                            let tk = self.check_expr(&args[0], Some(k));
+                            self.expect_type(&tk, k, args[0].span, "`Map.get` key type mismatch");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Option(v.clone())
+                    }
+                    "has" => {
+                        if self.expect_arg_count("Map.has", 1, args.len(), call_span) {
+                            let tk = self.check_expr(&args[0], Some(k));
+                            self.expect_type(&tk, k, args[0].span, "`Map.has` key type mismatch");
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "remove" => {
+                        self.verify_mutable_receiver(base, "remove");
+                        if self.expect_arg_count("Map.remove", 1, args.len(), call_span) {
+                            let tk = self.check_expr(&args[0], Some(k));
+                            self.expect_type(
+                                &tk,
+                                k,
+                                args[0].span,
+                                "`Map.remove` key type mismatch",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "len" => {
+                        if !self.expect_arg_count("Map.len", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Int
+                    }
+                    "keys" => {
+                        if !self.expect_arg_count("Map.keys", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Type::List(k.clone())
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Map` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+
+            Type::Set(inner) => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Set.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "insert" => {
+                        self.verify_mutable_receiver(base, "insert");
+                        if self.expect_arg_count("Set.insert", 1, args.len(), call_span) {
+                            let tv = self.check_expr(&args[0], Some(inner));
+                            self.expect_type(
+                                &tv,
+                                inner,
+                                args[0].span,
+                                "`Set.insert` element type mismatch",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "has" => {
+                        if self.expect_arg_count("Set.has", 1, args.len(), call_span) {
+                            let tv = self.check_expr(&args[0], Some(inner));
+                            self.expect_type(
+                                &tv,
+                                inner,
+                                args[0].span,
+                                "`Set.has` element type mismatch",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "remove" => {
+                        self.verify_mutable_receiver(base, "remove");
+                        if self.expect_arg_count("Set.remove", 1, args.len(), call_span) {
+                            let tv = self.check_expr(&args[0], Some(inner));
+                            self.expect_type(
+                                &tv,
+                                inner,
+                                args[0].span,
+                                "`Set.remove` element type mismatch",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "len" => {
+                        if !self.expect_arg_count("Set.len", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Int
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Set` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+
+            Type::Option(inner) => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Option.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "is_some" | "is_none" => {
+                        if !self.expect_arg_count(
+                            &format!("Option.{}", method),
+                            0,
+                            args.len(),
+                            call_span,
+                        ) {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Bool
+                    }
+                    "unwrap_or" => {
+                        if self.expect_arg_count("Option.unwrap_or", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(inner));
+                            self.expect_type(
+                                &ty,
+                                inner,
+                                args[0].span,
+                                "`Option.unwrap_or` default value type mismatch",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        inner.as_ref().clone()
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Option` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
+
+            Type::Task(inner) => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Task.{}", method), 0, type_args.len(), call_span);
+                }
+                if method == "join" {
+                    if !self.expect_arg_count("Task.join", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     inner.as_ref().clone()
-                }
-                _ => {
+                } else {
                     self.check_args_fallback(args);
                     self.diags.push(Diagnostic::error(
                         "E0102",
                         "unknown-method",
                         call_span,
-                        format!("`Option` has no method `{}`", method),
+                        format!("`Task` has no method `{}`", method),
                     ));
                     Type::Unknown
                 }
-            },
+            }
 
             Type::Int => match method {
                 "to_str" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Int.to_str", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Int.to_str", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Str
                 }
                 "abs" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Int.abs", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Int.abs", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Int
                 }
-                _ => {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
                         call_span,
-                        format!("`Int` has no method `{}`", method),
-                    ));
-                    Type::Unknown
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Int` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
+            },
+
+            Type::Int32 => match method {
+                "to_str" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Int32.to_str", 0, type_args.len(), call_span);
+                    }
+                    if !self.expect_arg_count("Int32.to_str", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Str
                 }
+                "to_int" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Int32.to_int", 0, type_args.len(), call_span);
+                    }
+                    if !self.expect_arg_count("Int32.to_int", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Int
+                }
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
+                        call_span,
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Int32` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
+            },
+
+            Type::Byte => match method {
+                "to_str" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Byte.to_str", 0, type_args.len(), call_span);
+                    }
+                    if !self.expect_arg_count("Byte.to_str", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Str
+                }
+                "to_int" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Byte.to_int", 0, type_args.len(), call_span);
+                    }
+                    if !self.expect_arg_count("Byte.to_int", 0, args.len(), call_span) {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Int
+                }
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
+                        call_span,
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Byte` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
             },
 
             Type::Float => match method {
                 "to_str" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Float.to_str", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Float.to_str", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Str
                 }
-                _ => {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
                         call_span,
-                        format!("`Float` has no method `{}`", method),
-                    ));
-                    Type::Unknown
-                }
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Float` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
             },
 
             Type::Bool => match method {
                 "to_str" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("Bool.to_str", 0, type_args.len(), call_span);
+                    }
                     if !self.expect_arg_count("Bool.to_str", 0, args.len(), call_span) {
                         self.check_args_fallback(args);
                     }
                     Type::Str
                 }
-                _ => {
-                    self.check_args_fallback(args);
-                    self.diags.push(Diagnostic::error(
-                        "E0102",
-                        "unknown-method",
+                _ => self
+                    .try_check_user_instance_method(
+                        base,
+                        base_ty,
+                        method,
+                        type_args,
+                        args,
                         call_span,
-                        format!("`Bool` has no method `{}`", method),
-                    ));
-                    Type::Unknown
-                }
+                        expected,
+                        in_error_handler,
+                    )
+                    .unwrap_or_else(|| {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Bool` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }),
             },
 
             Type::Unknown => {
@@ -2831,20 +5560,92 @@ impl Checker {
                 Type::Unknown
             }
 
-            other => {
-                self.check_args_fallback(args);
-                self.diags.push(Diagnostic::error(
-                    "E0204",
-                    "unknown-method",
+            other => self
+                .try_check_user_instance_method(
+                    base,
+                    other,
+                    method,
+                    type_args,
+                    args,
                     call_span,
-                    format!("type `{}` has no method `{}`", other.display_name(), method),
-                ));
-                Type::Unknown
-            }
+                    expected,
+                    in_error_handler,
+                )
+                .unwrap_or_else(|| {
+                    self.check_args_fallback(args);
+                    self.diags.push(Diagnostic::error(
+                        "E0204",
+                        "unknown-method",
+                        call_span,
+                        format!("type `{}` has no method `{}`", other.display_name(), method),
+                    ));
+                    Type::Unknown
+                }),
         }
     }
 
-    fn check_refined_constructor(&mut self, type_name: &str, args: &[Expr], call_span: Span) -> Type {
+    #[allow(clippy::too_many_arguments)]
+    fn try_check_user_instance_method(
+        &mut self,
+        base: &Expr,
+        base_ty: &Type,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        call_span: Span,
+        expected: Option<&Type>,
+        in_error_handler: bool,
+    ) -> Option<Type> {
+        let type_name = Self::impl_target_name(base_ty)?;
+        let key = (type_name.clone(), method.to_string());
+        let sig = self.checked.methods.get(&key)?.clone();
+
+        match sig.self_mode {
+            None => {
+                self.check_args_fallback(args);
+                self.diags.push(Diagnostic::error(
+                    "E0204",
+                    "associated-fn-not-method",
+                    call_span,
+                    format!(
+                        "`{}.{}` is an associated function; call it as `{}.{}(...)`",
+                        type_name, method, type_name, method
+                    ),
+                ));
+                return Some(Type::Unknown);
+            }
+            Some(SelfMode::Mut) => {
+                self.verify_mutable_receiver(base, method);
+            }
+            Some(SelfMode::Borrow) => {}
+        }
+
+        let mut subst = HashMap::new();
+        if let Some((_, target_ty)) = self.method_impl_info.get(&key).cloned() {
+            self.unify_type(&target_ty, base_ty, &mut subst);
+            subst.insert("Self".into(), base_ty.clone());
+        }
+
+        let ret = self.check_sig_call(
+            &sig,
+            &[],
+            &subst,
+            type_args,
+            args,
+            call_span,
+            expected,
+            in_error_handler,
+        );
+        self.record_method_target(call_span, &type_name, method);
+        Some(ret)
+    }
+
+    fn check_refined_constructor(
+        &mut self,
+        type_name: &str,
+        args: &[Expr],
+        call_span: Span,
+    ) -> Type {
         let info = self.checked.type_aliases.get(type_name).unwrap().clone();
         let ret_ty = if info.distinct {
             Type::Distinct(type_name.to_string())
@@ -2893,22 +5694,45 @@ impl Checker {
                         );
                     }
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0302",
-                            "runtime-refinement-requires-parse",
-                            call_span,
-                            format!(
-                                "cannot construct refined type `{}` from non-literal expression",
-                                type_name
-                            ),
-                        )
-                        .with_hint(format!(
-                            "use `{}.parse(...)` to validate runtime values explicitly",
-                            type_name
-                        ))
-                        .with_fix(format!("{}.parse(...)", type_name)),
-                    );
+                    self.emit_runtime_refinement_error(type_name, call_span);
+                }
+            } else if root_base == Type::Int32 {
+                if let Some(val) = Self::eval_const_int32(arg) {
+                    if !Self::satisfies_int_refinement(val, refinement) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0301",
+                                "refinement-failed",
+                                call_span,
+                                format!(
+                                    "compile-time refinement failed: `{}` does not satisfy `{}`",
+                                    val, type_name
+                                ),
+                            )
+                            .with_hint(Self::describe_refinement(type_name, refinement)),
+                        );
+                    }
+                } else {
+                    self.emit_runtime_refinement_error(type_name, call_span);
+                }
+            } else if root_base == Type::Byte {
+                if let Some(val) = Self::eval_const_byte(arg) {
+                    if !Self::satisfies_int_refinement(val, refinement) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0301",
+                                "refinement-failed",
+                                call_span,
+                                format!(
+                                    "compile-time refinement failed: `{}` does not satisfy `{}`",
+                                    val, type_name
+                                ),
+                            )
+                            .with_hint(Self::describe_refinement(type_name, refinement)),
+                        );
+                    }
+                } else {
+                    self.emit_runtime_refinement_error(type_name, call_span);
                 }
             } else if root_base == Type::Str {
                 if let Some(s) = Self::eval_const_str(arg) {
@@ -2928,41 +5752,33 @@ impl Checker {
                         );
                     }
                 } else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0302",
-                            "runtime-refinement-requires-parse",
-                            call_span,
-                            format!(
-                                "cannot construct refined type `{}` from non-literal expression",
-                                type_name
-                            ),
-                        )
-                        .with_hint(format!(
-                            "use `{}.parse(...)` to validate runtime values explicitly",
-                            type_name
-                        ))
-                        .with_fix(format!("{}.parse(...)", type_name)),
-                    );
+                    self.emit_runtime_refinement_error(type_name, call_span);
                 }
             } else {
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0302",
-                        "runtime-refinement-requires-parse",
-                        call_span,
-                        format!(
-                            "cannot construct refined type `{}` from non-literal expression",
-                            type_name
-                        ),
-                    )
-                    .with_hint(format!("use `{}.parse(...)` instead", type_name))
-                    .with_fix(format!("{}.parse(...)", type_name)),
-                );
+                self.emit_runtime_refinement_error(type_name, call_span);
             }
         }
 
         ret_ty
+    }
+
+    fn emit_runtime_refinement_error(&mut self, type_name: &str, call_span: Span) {
+        self.diags.push(
+            Diagnostic::error(
+                "E0302",
+                "runtime-refinement-requires-parse",
+                call_span,
+                format!(
+                    "cannot construct refined type `{}` from non-literal expression",
+                    type_name
+                ),
+            )
+            .with_hint(format!(
+                "use `{}.parse(...)` to validate runtime values explicitly",
+                type_name
+            ))
+            .with_fix(format!("{}.parse(...)", type_name)),
+        );
     }
 
     fn eval_const_int(expr: &Expr) -> Option<i64> {
@@ -2972,6 +5788,46 @@ impl Checker {
                 op: UnaryOp::Neg,
                 expr: inner,
             } => Self::eval_const_int(inner).and_then(|v| v.checked_neg()),
+            _ => None,
+        }
+    }
+
+    fn eval_const_int32(expr: &Expr) -> Option<i64> {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } if type_args.is_empty() && args.len() == 1 => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if name == "Int32" {
+                        return Self::eval_const_int(&args[0]);
+                    }
+                }
+                None
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => Self::eval_const_int32(inner).and_then(|v| v.checked_neg()),
+            _ => None,
+        }
+    }
+
+    fn eval_const_byte(expr: &Expr) -> Option<i64> {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } if type_args.is_empty() && args.len() == 1 => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if name == "Byte" {
+                        return Self::eval_const_int(&args[0]);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -3074,14 +5930,14 @@ impl Checker {
         }
     }
 
-    fn is_non_zero_refined_int(&self, ty: &Type) -> bool {
+    fn is_non_zero_refined(&self, ty: &Type, expected_base: &Type) -> bool {
         let Type::Distinct(name) = ty else {
             return false;
         };
         let Some(info) = self.checked.type_aliases.get(name) else {
             return false;
         };
-        if self.resolve_base_including_alias(&info.base) != Type::Int {
+        if self.resolve_base_including_alias(&info.base) != *expected_base {
             return false;
         }
         let Some(refinement) = &info.refinement else {
@@ -3134,6 +5990,9 @@ impl Checker {
                 if lty == Type::Int && rty == Type::Int {
                     return Type::Int;
                 }
+                if lty == Type::Int32 && rty == Type::Int32 {
+                    return Type::Int32;
+                }
                 if lty == Type::Float && rty == Type::Float {
                     return Type::Float;
                 }
@@ -3151,7 +6010,7 @@ impl Checker {
                             "E0204",
                             "type-mismatch",
                             span,
-                            "`%` is only supported on `Int`, not `Float`",
+                            "`%` is only supported on `Int` and `Int32`, not `Float`",
                         ));
                         return Type::Unknown;
                     }
@@ -3168,12 +6027,12 @@ impl Checker {
                     return Type::Float;
                 }
 
-                // Integer division/modulo: allow `Int op Int` OR `Int op NonZeroDistinctInt`
+                // Int division/modulo
                 let left_is_int = lty == Type::Int;
                 let right_is_int = rty == Type::Int;
-                let right_is_nonzero_distinct = self.is_non_zero_refined_int(&rty);
+                let right_is_nonzero_int = self.is_non_zero_refined(&rty, &Type::Int);
 
-                if left_is_int && (right_is_int || right_is_nonzero_distinct) {
+                if left_is_int && (right_is_int || right_is_nonzero_int) {
                     if let Some(val) = Self::eval_const_int(right) {
                         if val == 0 {
                             self.diags.push(
@@ -3186,7 +6045,7 @@ impl Checker {
                                 .with_hint("use a non-zero divisor or `Int.div(a, b)`"),
                             );
                         }
-                    } else if !right_is_nonzero_distinct {
+                    } else if !right_is_nonzero_int {
                         self.diags.push(
                             Diagnostic::error(
                                 "E0303",
@@ -3200,6 +6059,40 @@ impl Checker {
                         );
                     }
                     return Type::Int;
+                }
+
+                // Int32 division/modulo
+                let left_is_int32 = lty == Type::Int32;
+                let right_is_int32 = rty == Type::Int32;
+                let right_is_nonzero_int32 = self.is_non_zero_refined(&rty, &Type::Int32);
+
+                if left_is_int32 && (right_is_int32 || right_is_nonzero_int32) {
+                    if let Some(val) = Self::eval_const_int32(right) {
+                        if val == 0 {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0303",
+                                    "unsafe-division",
+                                    right.span,
+                                    "division by literal `0`",
+                                )
+                                .with_hint("use a non-zero `Int32` divisor"),
+                            );
+                        }
+                    } else if !right_is_nonzero_int32 {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0303",
+                                "unsafe-division",
+                                span,
+                                "potentially unsafe `Int32` division/modulo by unverified `Int32`",
+                            )
+                            .with_hint(
+                                "use a non-zero `Int32` literal or refine the divisor with `distinct Int32 where it != 0`",
+                            ),
+                        );
+                    }
+                    return Type::Int32;
                 }
 
                 self.emit_numeric_op_error(op, &lty, &rty, span);
@@ -3218,11 +6111,8 @@ impl Checker {
                             rty.display_name()
                         ),
                     );
-                    if matches!(
-                        (&lty, &rty),
-                        (Type::Int, Type::Float) | (Type::Float, Type::Int)
-                    ) {
-                        diag = diag.with_hint("use `Float.from_int(...)` to compare `Int` and `Float`");
+                    if let Some(hint) = Self::coercion_hint(&lty, &rty) {
+                        diag = diag.with_hint(hint);
                     } else if matches!(lty, Type::Distinct(_)) || matches!(rty, Type::Distinct(_)) {
                         diag = diag.with_hint("use `.value` to unwrap `distinct` types explicitly");
                     }
@@ -3236,6 +6126,8 @@ impl Checker {
                     let valid = matches!(
                         (&lty, &rty),
                         (Type::Int, Type::Int)
+                            | (Type::Int32, Type::Int32)
+                            | (Type::Byte, Type::Byte)
                             | (Type::Float, Type::Float)
                             | (Type::Str, Type::Str)
                     );
@@ -3250,13 +6142,13 @@ impl Checker {
                                 rty.display_name()
                             ),
                         );
-                        if matches!(
-                            (&lty, &rty),
-                            (Type::Int, Type::Float) | (Type::Float, Type::Int)
-                        ) {
-                            diag = diag.with_hint("use `Float.from_int(...)` instead of implicit conversion");
-                        } else if matches!(lty, Type::Distinct(_)) || matches!(rty, Type::Distinct(_)) {
-                            diag = diag.with_hint("use `.value` to unwrap `distinct` types before ordering");
+                        if let Some(hint) = Self::coercion_hint(&lty, &rty) {
+                            diag = diag.with_hint(hint);
+                        } else if matches!(lty, Type::Distinct(_)) || matches!(rty, Type::Distinct(_))
+                        {
+                            diag = diag.with_hint(
+                                "use `.value` to unwrap `distinct` types before ordering",
+                            );
                         }
                         self.diags.push(diag);
                     }
@@ -3265,10 +6157,29 @@ impl Checker {
             }
 
             BinOp::And | BinOp::Or => {
-                self.expect_type(&lty, &Type::Bool, left.span, "logical operator requires `Bool`");
-                self.expect_type(&rty, &Type::Bool, right.span, "logical operator requires `Bool`");
+                self.expect_type(
+                    &lty,
+                    &Type::Bool,
+                    left.span,
+                    "logical operator requires `Bool`",
+                );
+                self.expect_type(
+                    &rty,
+                    &Type::Bool,
+                    right.span,
+                    "logical operator requires `Bool`",
+                );
                 Type::Bool
             }
+        }
+    }
+
+    fn coercion_hint(a: &Type, b: &Type) -> Option<&'static str> {
+        let is_num = |t: &Type| matches!(t, Type::Int | Type::Int32 | Type::Byte | Type::Float);
+        if is_num(a) && is_num(b) && a != b {
+            Some("Monster has zero implicit numeric coercions; convert explicitly using `Float.from_int(...)`, `Int32.from_int(...)`, `Int32.to_int(...)`, `Byte.from_int(...)`, or `Byte.to_int(...)`")
+        } else {
+            None
         }
     }
 
@@ -3292,13 +6203,8 @@ impl Checker {
                 rty.display_name()
             ),
         );
-        if matches!(
-            (lty, rty),
-            (Type::Int, Type::Float) | (Type::Float, Type::Int)
-        ) {
-            diag = diag.with_hint(
-                "Monster has zero implicit coercions; convert `Int` using `Float.from_int(...)`",
-            );
+        if let Some(hint) = Self::coercion_hint(lty, rty) {
+            diag = diag.with_hint(hint);
         } else if matches!(lty, Type::Distinct(_)) || matches!(rty, Type::Distinct(_)) {
             diag = diag.with_hint("unwrap `distinct` types with `.value` before arithmetic");
         } else if op == BinOp::Add && *lty == Type::Str && *rty == Type::Str {
@@ -3327,7 +6233,9 @@ impl Checker {
                     span,
                     format!("{} inside pure contract of `{}`", reason, fn_label),
                 )
-                .with_hint("`requires` and `ensures` contracts must be pure and cannot use capabilities"),
+                .with_hint(
+                    "`requires` and `ensures` contracts must be pure and cannot use capabilities",
+                ),
             );
             return;
         }
@@ -3341,7 +6249,10 @@ impl Checker {
                 "E0401",
                 "capability-required",
                 span,
-                format!("function `{}` uses capability `{}` without declaring `uses ({})`", fn_label, cap, cap),
+                format!(
+                    "function `{}` uses capability `{}` without declaring `uses ({})`",
+                    fn_label, cap, cap
+                ),
             )
             .with_hint(format!(
                 "add `uses ({})` to `{}` signature or wrap in a `with` block",
@@ -3356,7 +6267,12 @@ impl Checker {
             ("Clock", "fixed") => {
                 if self.expect_arg_count("Clock.fixed", 1, ov.args.len(), ov.span) {
                     let ty = self.check_expr(&ov.args[0], Some(&Type::Int));
-                    self.expect_type(&ty, &Type::Int, ov.args[0].span, "`Clock.fixed` expects `Int`");
+                    self.expect_type(
+                        &ty,
+                        &Type::Int,
+                        ov.args[0].span,
+                        "`Clock.fixed` expects `Int`",
+                    );
                 } else {
                     self.check_args_fallback(&ov.args);
                 }
@@ -3365,9 +6281,19 @@ impl Checker {
             ("Env", "mock") => {
                 if self.expect_arg_count("Env.mock", 2, ov.args.len(), ov.span) {
                     let t0 = self.check_expr(&ov.args[0], Some(&Type::Str));
-                    self.expect_type(&t0, &Type::Str, ov.args[0].span, "`Env.mock` key must be `Str`");
+                    self.expect_type(
+                        &t0,
+                        &Type::Str,
+                        ov.args[0].span,
+                        "`Env.mock` key must be `Str`",
+                    );
                     let t1 = self.check_expr(&ov.args[1], Some(&Type::Str));
-                    self.expect_type(&t1, &Type::Str, ov.args[1].span, "`Env.mock` value must be `Str`");
+                    self.expect_type(
+                        &t1,
+                        &Type::Str,
+                        ov.args[1].span,
+                        "`Env.mock` value must be `Str`",
+                    );
                 } else {
                     self.check_args_fallback(&ov.args);
                 }
@@ -3376,11 +6302,37 @@ impl Checker {
             ("Rand", "seeded") => {
                 if self.expect_arg_count("Rand.seeded", 1, ov.args.len(), ov.span) {
                     let ty = self.check_expr(&ov.args[0], Some(&Type::Int));
-                    self.expect_type(&ty, &Type::Int, ov.args[0].span, "`Rand.seeded` expects `Int`");
+                    self.expect_type(
+                        &ty,
+                        &Type::Int,
+                        ov.args[0].span,
+                        "`Rand.seeded` expects `Int`",
+                    );
                 } else {
                     self.check_args_fallback(&ov.args);
                 }
                 Some("Rand".to_string())
+            }
+            ("Net", "mock") => {
+                if self.expect_arg_count("Net.mock", 2, ov.args.len(), ov.span) {
+                    let t0 = self.check_expr(&ov.args[0], Some(&Type::Str));
+                    self.expect_type(
+                        &t0,
+                        &Type::Str,
+                        ov.args[0].span,
+                        "`Net.mock` url must be `Str`",
+                    );
+                    let t1 = self.check_expr(&ov.args[1], Some(&Type::Str));
+                    self.expect_type(
+                        &t1,
+                        &Type::Str,
+                        ov.args[1].span,
+                        "`Net.mock` response must be `Str`",
+                    );
+                } else {
+                    self.check_args_fallback(&ov.args);
+                }
+                Some("Net".to_string())
             }
             _ => {
                 self.check_args_fallback(&ov.args);
@@ -3391,7 +6343,9 @@ impl Checker {
                         ov.span,
                         format!("unsupported capability override `{}.{}`", ov.cap, ov.method),
                     )
-                    .with_hint("supported overrides are `Clock.fixed(ms)`, `Env.mock(key, val)`, and `Rand.seeded(seed)`"),
+                    .with_hint(
+                        "supported overrides are `Clock.fixed(ms)`, `Env.mock(key, val)`, `Rand.seeded(seed)`, and `Net.mock(url, response)`",
+                    ),
                 );
                 None
             }
@@ -3454,7 +6408,6 @@ impl Checker {
             }
             Pattern::Ident(name, span) => {
                 if name == "None" && matches!(scrut_ty, Type::Option(_)) {
-                    // Handle ASTs where `None` was represented as Ident
                     self.record_node_type(*span, scrut_ty);
                     return;
                 }
@@ -3503,7 +6456,10 @@ impl Checker {
                                     "E0204",
                                     "type-mismatch",
                                     *span,
-                                    format!("expected `Option` pattern, found `{}.{}`", en, variant_name),
+                                    format!(
+                                        "expected `Option` pattern, found `{}.{}`",
+                                        en, variant_name
+                                    ),
                                 ));
                                 return;
                             }
@@ -3515,7 +6471,10 @@ impl Checker {
                                         "E0204",
                                         "pattern-arity-mismatch",
                                         *span,
-                                        format!("`Some` pattern expects 1 binding, found {}", bindings.len()),
+                                        format!(
+                                            "`Some` pattern expects 1 binding, found {}",
+                                            bindings.len()
+                                        ),
                                     ));
                                 } else {
                                     self.check_pattern(&bindings[0], inner);
@@ -3549,7 +6508,10 @@ impl Checker {
                                     "E0204",
                                     "type-mismatch",
                                     *span,
-                                    format!("expected `Result` pattern, found `{}.{}`", en, variant_name),
+                                    format!(
+                                        "expected `Result` pattern, found `{}.{}`",
+                                        en, variant_name
+                                    ),
                                 ));
                                 return;
                             }
@@ -3561,7 +6523,10 @@ impl Checker {
                                         "E0204",
                                         "pattern-arity-mismatch",
                                         *span,
-                                        format!("`Ok` pattern expects 1 binding, found {}", bindings.len()),
+                                        format!(
+                                            "`Ok` pattern expects 1 binding, found {}",
+                                            bindings.len()
+                                        ),
                                     ));
                                 } else {
                                     self.check_pattern(&bindings[0], ok);
@@ -3573,7 +6538,10 @@ impl Checker {
                                         "E0204",
                                         "pattern-arity-mismatch",
                                         *span,
-                                        format!("`Err` pattern expects 1 binding, found {}", bindings.len()),
+                                        format!(
+                                            "`Err` pattern expects 1 binding, found {}",
+                                            bindings.len()
+                                        ),
                                     ));
                                 } else {
                                     self.check_pattern(&bindings[0], err);
@@ -3590,7 +6558,7 @@ impl Checker {
                         }
                     }
 
-                    Type::Enum(ename) | Type::Error(ename) => {
+                    Type::Enum(ename) | Type::GenericEnum(ename, _) | Type::Error(ename) => {
                         if let Some(en) = enum_name {
                             if en != ename {
                                 self.diags.push(Diagnostic::error(
@@ -3605,12 +6573,18 @@ impl Checker {
                                 return;
                             }
                         }
-                        let info = if matches!(scrut_ty, Type::Enum(_)) {
-                            self.checked.enums.get(ename).cloned()
-                        } else {
+                        let info = if matches!(scrut_ty, Type::Error(_)) {
                             self.checked.errors.get(ename).cloned()
+                        } else {
+                            self.checked.enums.get(ename).cloned()
                         };
                         if let Some(info) = info {
+                            let subst = match scrut_ty {
+                                Type::GenericEnum(_, args) => {
+                                    Self::build_subst(&info.type_params, args)
+                                }
+                                _ => HashMap::new(),
+                            };
                             if let Some(v) = info.variants.iter().find(|v| v.name == *variant_name) {
                                 if bindings.len() != v.fields.len() {
                                     self.diags.push(Diagnostic::error(
@@ -3627,7 +6601,8 @@ impl Checker {
                                     ));
                                 } else {
                                     for (b, (_, fty)) in bindings.iter().zip(v.fields.iter()) {
-                                        self.check_pattern(b, fty);
+                                        let sub_fty = Self::subst_type(fty, &subst);
+                                        self.check_pattern(b, &sub_fty);
                                     }
                                 }
                             } else {
@@ -3802,14 +6777,18 @@ impl Checker {
                 }
                 missing
             }
-            Type::Enum(ename) | Type::Error(ename) => {
-                let info = if matches!(scrut_ty, Type::Enum(_)) {
-                    self.checked.enums.get(ename)
-                } else {
+            Type::Enum(ename) | Type::GenericEnum(ename, _) | Type::Error(ename) => {
+                let info = if matches!(scrut_ty, Type::Error(_)) {
                     self.checked.errors.get(ename)
+                } else {
+                    self.checked.enums.get(ename)
                 };
                 let Some(info) = info else {
                     return Vec::new();
+                };
+                let subst = match scrut_ty {
+                    Type::GenericEnum(_, args) => Self::build_subst(&info.type_params, args),
+                    _ => HashMap::new(),
                 };
                 let mut missing = Vec::new();
                 for v in &info.variants {
@@ -3837,12 +6816,11 @@ impl Checker {
                             missing.push(format!("{}.{}({})", ename, v.name, wildcards));
                         }
                     } else if v.fields.len() == 1 {
-                        let sub_pats: Vec<&Pattern> = matching
-                            .iter()
-                            .filter_map(|b| b.first())
-                            .collect();
+                        let sub_pats: Vec<&Pattern> =
+                            matching.iter().filter_map(|b| b.first()).collect();
                         if !sub_pats.is_empty() {
-                            for m in self.missing_patterns(&v.fields[0].1, &sub_pats) {
+                            let field_ty = Self::subst_type(&v.fields[0].1, &subst);
+                            for m in self.missing_patterns(&field_ty, &sub_pats) {
                                 missing.push(format!("{}.{}({})", ename, v.name, m));
                             }
                         }
@@ -3856,18 +6834,264 @@ impl Checker {
     }
 
     // -------------------------------------------------------------------------
-    // Type Compatibility & Utilities
+    // Type Compatibility, Generics, JSON & Task Helpers
     // -------------------------------------------------------------------------
+
+    fn build_subst(
+        type_params: &[(String, Option<String>)],
+        args: &[Type],
+    ) -> HashMap<String, Type> {
+        let mut subst = HashMap::new();
+        for ((name, _), arg) in type_params.iter().zip(args.iter()) {
+            subst.insert(name.clone(), arg.clone());
+        }
+        subst
+    }
+
+    fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+        if subst.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Type::List(t) => Type::List(Box::new(Self::subst_type(t, subst))),
+            Type::Set(t) => Type::Set(Box::new(Self::subst_type(t, subst))),
+            Type::Option(t) => Type::Option(Box::new(Self::subst_type(t, subst))),
+            Type::Task(t) => Type::Task(Box::new(Self::subst_type(t, subst))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(Self::subst_type(k, subst)),
+                Box::new(Self::subst_type(v, subst)),
+            ),
+            Type::Result(ok, err) => Type::Result(
+                Box::new(Self::subst_type(ok, subst)),
+                Box::new(Self::subst_type(err, subst)),
+            ),
+            Type::GenericStruct(name, args) => Type::GenericStruct(
+                name.clone(),
+                args.iter().map(|a| Self::subst_type(a, subst)).collect(),
+            ),
+            Type::GenericEnum(name, args) => Type::GenericEnum(
+                name.clone(),
+                args.iter().map(|a| Self::subst_type(a, subst)).collect(),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    fn has_unresolved_type_param(ty: &Type) -> bool {
+        match ty {
+            Type::TypeParam(_) => true,
+            Type::List(t) | Type::Set(t) | Type::Option(t) | Type::Task(t) => {
+                Self::has_unresolved_type_param(t)
+            }
+            Type::Map(k, v) | Type::Result(k, v) => {
+                Self::has_unresolved_type_param(k) || Self::has_unresolved_type_param(v)
+            }
+            Type::GenericStruct(_, args) | Type::GenericEnum(_, args) => {
+                args.iter().any(Self::has_unresolved_type_param)
+            }
+            _ => false,
+        }
+    }
+
+    fn unify_type(&self, pattern: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
+        if *actual == Type::Unknown {
+            return;
+        }
+        match (pattern, actual) {
+            (Type::TypeParam(name), _) => {
+                subst.entry(name.clone()).or_insert_with(|| actual.clone());
+            }
+            (Type::List(p), Type::List(a))
+            | (Type::Set(p), Type::Set(a))
+            | (Type::Option(p), Type::Option(a))
+            | (Type::Task(p), Type::Task(a)) => {
+                self.unify_type(p, a, subst);
+            }
+            (Type::Map(pk, pv), Type::Map(ak, av)) => {
+                self.unify_type(pk, ak, subst);
+                self.unify_type(pv, av, subst);
+            }
+            (Type::Result(po, pe), Type::Result(ao, ae)) => {
+                self.unify_type(po, ao, subst);
+                self.unify_type(pe, ae, subst);
+            }
+            (Type::GenericStruct(pn, pa), Type::GenericStruct(an, aa))
+            | (Type::GenericEnum(pn, pa), Type::GenericEnum(an, aa))
+                if pn == an && pa.len() == aa.len() =>
+            {
+                for (p, a) in pa.iter().zip(aa.iter()) {
+                    self.unify_type(p, a, subst);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_valid_json_type(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int | Type::Int32 | Type::Byte | Type::Float | Type::Bool | Type::Str => true,
+            Type::List(inner) | Type::Option(inner) => self.is_valid_json_type(inner, visited),
+            Type::Map(k, v) => {
+                matches!(self.checked.resolve_base_type(k), Type::Str)
+                    && self.is_valid_json_type(v, visited)
+            }
+            Type::Distinct(name) => {
+                let base = self.checked.resolve_base_type(ty);
+                if matches!(base, Type::Distinct(ref n) if n == name) {
+                    false
+                } else {
+                    self.is_valid_json_type(&base, visited)
+                }
+            }
+            Type::Struct(name) => {
+                if !visited.insert(format!("struct:{}", name)) {
+                    return true;
+                }
+                let Some(info) = self.checked.structs.get(name) else {
+                    return false;
+                };
+                info.fields
+                    .iter()
+                    .all(|(_, fty)| self.is_valid_json_type(fty, visited))
+            }
+            Type::GenericStruct(name, args) => {
+                if args.iter().any(|a| !self.is_valid_json_type(a, visited)) {
+                    return false;
+                }
+                let Some(info) = self.checked.structs.get(name) else {
+                    return false;
+                };
+                let subst = Self::build_subst(&info.type_params, args);
+                info.fields.iter().all(|(_, fty)| {
+                    let st = Self::subst_type(fty, &subst);
+                    self.is_valid_json_type(&st, visited)
+                })
+            }
+            Type::Enum(name) => {
+                if !visited.insert(format!("enum:{}", name)) {
+                    return true;
+                }
+                let Some(info) = self.checked.enums.get(name) else {
+                    return false;
+                };
+                info.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|(_, fty)| self.is_valid_json_type(fty, visited))
+                })
+            }
+            Type::GenericEnum(name, args) => {
+                if args.iter().any(|a| !self.is_valid_json_type(a, visited)) {
+                    return false;
+                }
+                let Some(info) = self.checked.enums.get(name) else {
+                    return false;
+                };
+                let subst = Self::build_subst(&info.type_params, args);
+                info.variants.iter().all(|v| {
+                    v.fields.iter().all(|(_, fty)| {
+                        let st = Self::subst_type(fty, &subst);
+                        self.is_valid_json_type(&st, visited)
+                    })
+                })
+            }
+            Type::TypeParam(_)
+            | Type::Task(_)
+            | Type::Error(_)
+            | Type::Result(_, _)
+            | Type::Set(_)
+            | Type::Unit
+            | Type::Unknown => false,
+        }
+    }
+
+    fn contains_task_type(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_task_type_inner(ty, &mut visited)
+    }
+
+    fn contains_task_type_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Task(_) => true,
+            Type::List(t) | Type::Set(t) | Type::Option(t) => {
+                self.contains_task_type_inner(t, visited)
+            }
+            Type::Map(k, v) | Type::Result(k, v) => {
+                self.contains_task_type_inner(k, visited)
+                    || self.contains_task_type_inner(v, visited)
+            }
+            Type::GenericStruct(name, args) => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_task_type_inner(a, visited))
+                {
+                    return true;
+                }
+                if let Some(info) = self.checked.structs.get(name) {
+                    let subst = Self::build_subst(&info.type_params, args);
+                    return info.fields.iter().any(|(_, fty)| {
+                        let st = Self::subst_type(fty, &subst);
+                        self.contains_task_type_inner(&st, visited)
+                    });
+                }
+                false
+            }
+            Type::GenericEnum(name, args) => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_task_type_inner(a, visited))
+                {
+                    return true;
+                }
+                if let Some(info) = self.checked.enums.get(name) {
+                    let subst = Self::build_subst(&info.type_params, args);
+                    return info.variants.iter().any(|v| {
+                        v.fields.iter().any(|(_, fty)| {
+                            let st = Self::subst_type(fty, &subst);
+                            self.contains_task_type_inner(&st, visited)
+                        })
+                    });
+                }
+                false
+            }
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.checked.structs.get(name).map_or(false, |info| {
+                    info.fields
+                        .iter()
+                        .any(|(_, fty)| self.contains_task_type_inner(fty, visited))
+                })
+            }
+            _ => false,
+        }
+    }
 
     fn types_compatible(&self, actual: &Type, expected: &Type) -> bool {
         if *actual == Type::Unknown || *expected == Type::Unknown {
             return true;
         }
         match (actual, expected) {
-            (Type::List(a), Type::List(b)) => self.types_compatible(a, b),
-            (Type::Option(a), Type::Option(b)) => self.types_compatible(a, b),
+            (Type::List(a), Type::List(b))
+            | (Type::Set(a), Type::Set(b))
+            | (Type::Option(a), Type::Option(b))
+            | (Type::Task(a), Type::Task(b)) => self.types_compatible(a, b),
+            (Type::Map(ak, av), Type::Map(bk, bv)) => {
+                self.types_compatible(ak, bk) && self.types_compatible(av, bv)
+            }
             (Type::Result(a1, a2), Type::Result(b1, b2)) => {
                 self.types_compatible(a1, b1) && self.types_compatible(a2, b2)
+            }
+            (Type::GenericStruct(na, aa), Type::GenericStruct(nb, ab))
+            | (Type::GenericEnum(na, aa), Type::GenericEnum(nb, ab)) => {
+                na == nb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(a, b)| self.types_compatible(a, b))
             }
             _ => actual == expected,
         }
@@ -3888,13 +7112,8 @@ impl Checker {
                 actual.display_name()
             ),
         );
-        if matches!(
-            (actual, expected),
-            (Type::Int, Type::Float) | (Type::Float, Type::Int)
-        ) {
-            diag = diag.with_hint(
-                "Monster does not implicitly coerce `Int` and `Float`; use `Float.from_int(...)`",
-            );
+        if let Some(hint) = Self::coercion_hint(actual, expected) {
+            diag = diag.with_hint(hint);
         } else if matches!(actual, Type::Distinct(_)) || matches!(expected, Type::Distinct(_)) {
             diag = diag.with_hint(
                 "distinct types never implicitly convert; use `.value` to unwrap or `TypeName(...)` / `.parse(...)` to wrap",
@@ -3915,7 +7134,10 @@ impl Checker {
                 "E0204",
                 "arity-mismatch",
                 span,
-                format!("`{}` expects {} argument(s), found {}", name, expected, actual),
+                format!(
+                    "`{}` expects {} argument(s), found {}",
+                    name, expected, actual
+                ),
             ));
             false
         } else {
@@ -3933,7 +7155,7 @@ impl Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Field, Param};
+    use crate::ast::{Field, ImportDecl, Param, TraitMethod};
 
     fn sp(id: usize) -> Span {
         let start = id * 10 + 1;
@@ -3979,6 +7201,18 @@ mod tests {
         e(
             ExprKind::Call {
                 callee: Box::new(callee),
+                type_args: vec![],
+                args,
+            },
+            id,
+        )
+    }
+
+    fn call_generic(callee: Expr, type_args: Vec<TypeExpr>, args: Vec<Expr>, id: usize) -> Expr {
+        e(
+            ExprKind::Call {
+                callee: Box::new(callee),
+                type_args,
                 args,
             },
             id,
@@ -3996,7 +7230,25 @@ mod tests {
         )
     }
 
-    fn simple_fn(
+    fn param(name: &str, is_mut: bool, ty: TypeExpr, id: usize) -> Param {
+        Param {
+            name: name.into(),
+            is_mut,
+            ty,
+            span: sp(id),
+        }
+    }
+
+    fn self_param(is_mut: bool, id: usize) -> Param {
+        Param {
+            name: "self".into(),
+            is_mut,
+            ty: TypeExpr::Unit(sp(id)),
+            span: sp(id),
+        }
+    }
+
+    fn simple_fn_decl(
         name: &str,
         params: Vec<(&str, TypeExpr, usize)>,
         ret_type: Option<TypeExpr>,
@@ -4004,13 +7256,16 @@ mod tests {
         uses: Vec<&str>,
         stmts: Vec<Stmt>,
         id: usize,
-    ) -> Item {
-        Item::Fn(FnDecl {
+    ) -> FnDecl {
+        FnDecl {
+            is_pub: false,
             name: name.into(),
+            type_params: vec![],
             params: params
                 .into_iter()
                 .map(|(n, ty, pid)| Param {
                     name: n.into(),
+                    is_mut: false,
                     ty,
                     span: sp(pid),
                 })
@@ -4025,7 +7280,19 @@ mod tests {
                 span: sp(id + 1),
             },
             span: sp(id),
-        })
+        }
+    }
+
+    fn simple_fn(
+        name: &str,
+        params: Vec<(&str, TypeExpr, usize)>,
+        ret_type: Option<TypeExpr>,
+        err_type: Option<TypeExpr>,
+        uses: Vec<&str>,
+        stmts: Vec<Stmt>,
+        id: usize,
+    ) -> Item {
+        Item::Fn(simple_fn_decl(name, params, ret_type, err_type, uses, stmts, id))
     }
 
     fn has_code(diags: &DiagnosticBag, code: &str) -> bool {
@@ -4037,7 +7304,9 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::Struct(StructDecl {
+                    is_pub: false,
                     name: "User".into(),
+                    type_params: vec![],
                     fields: vec![Field {
                         name: "id".into(),
                         ty: te("Int", 2),
@@ -4046,11 +7315,14 @@ mod tests {
                     span: sp(1),
                 }),
                 Item::Enum(EnumDecl {
+                    is_pub: false,
                     name: "User".into(),
+                    type_params: vec![],
                     variants: vec![],
                     span: sp(3),
                 }),
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "Int".into(),
                     distinct: true,
                     base: te("Int", 5),
@@ -4070,9 +7342,6 @@ mod tests {
 
     #[test]
     fn test_no_shadowing_e0201_and_unused_e0202_and_mut_e0203() {
-        // 1) Shadowing parameter in body -> E0201
-        // 2) Reassigning immutable local -> E0203
-        // 3) Unused local -> E0202
         let prog = Program {
             items: vec![simple_fn(
                 "demo",
@@ -4182,6 +7451,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "UserId".into(),
                     distinct: true,
                     base: te("Str", 2),
@@ -4195,7 +7465,6 @@ mod tests {
                     None,
                     vec![],
                     vec![
-                        // Int + Float -> E0204
                         Stmt::Let {
                             name: "_a".into(),
                             mutable: false,
@@ -4208,7 +7477,6 @@ mod tests {
                             ),
                             span: sp(9),
                         },
-                        // UserId == Str -> E0204
                         Stmt::Let {
                             name: "_b".into(),
                             mutable: false,
@@ -4235,6 +7503,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "UserId".into(),
                     distinct: true,
                     base: te("Str", 2),
@@ -4252,7 +7521,11 @@ mod tests {
                             name: "uid".into(),
                             mutable: false,
                             ty: None,
-                            value: call(ident("UserId", 7), vec![e(ExprKind::Str("u1".into()), 8)], 9),
+                            value: call(
+                                ident("UserId", 7),
+                                vec![e(ExprKind::Str("u1".into()), 8)],
+                                9,
+                            ),
                             span: sp(10),
                         },
                         Stmt::Let {
@@ -4264,37 +7537,35 @@ mod tests {
                         },
                         Stmt::Expr(call(
                             ident("assert_eq", 15),
-                            vec![field(ident("raw", 16), "len", 17)],
-                            18,
-                        )), // wait: assert_eq needs 2 args, let's fix!
+                            vec![
+                                call(field(ident("raw", 16), "len", 17), vec![], 18),
+                                call(
+                                    field(ident("Str", 19), "len", 20),
+                                    vec![e(ExprKind::Str("u1".into()), 21)],
+                                    22,
+                                ),
+                            ],
+                            23,
+                        )),
+                        Stmt::Return {
+                            value: Some(call(
+                                field(ident("Float", 24), "from_int", 25),
+                                vec![ident("n", 26)],
+                                27,
+                            )),
+                            span: sp(28),
+                        },
                     ],
                     3,
                 ),
             ],
         };
-        // Fix up the test AST cleanly with 2 args for assert_eq and return Float.from_int(n)
-        let mut prog = prog;
-        if let Item::Fn(ref mut f) = prog.items[1] {
-            f.body.stmts[2] = Stmt::Expr(call(
-                ident("assert_eq", 15),
-                vec![
-                    call(field(ident("raw", 16), "len", 17), vec![], 18),
-                    call(field(ident("Str", 19), "len", 20), vec![e(ExprKind::Str("u1".into()), 21)], 22),
-                ],
-                23,
-            ));
-            f.body.stmts.push(Stmt::Return {
-                value: Some(call(
-                    field(ident("Float", 24), "from_int", 25),
-                    vec![ident("n", 26)],
-                    27,
-                )),
-                span: sp(28),
-            });
-        }
         let (checked, diags) = check(&prog);
         assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.items);
-        assert_eq!(checked.node_types.get(&Checker::span_key(sp(10))), Some(&Type::Distinct("UserId".into())));
+        assert_eq!(
+            checked.node_types.get(&Checker::span_key(sp(10))),
+            Some(&Type::Distinct("UserId".into()))
+        );
     }
 
     #[test]
@@ -4302,6 +7573,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "Port".into(),
                     distinct: true,
                     base: te("Int", 2),
@@ -4314,6 +7586,7 @@ mod tests {
                     span: sp(1),
                 }),
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "NonEmpty".into(),
                     distinct: true,
                     base: te("Str", 5),
@@ -4332,7 +7605,6 @@ mod tests {
                     None,
                     vec![],
                     vec![
-                        // OK literal
                         Stmt::Let {
                             name: "_ok".into(),
                             mutable: false,
@@ -4340,7 +7612,6 @@ mod tests {
                             value: call(ident("Port", 10), vec![e(ExprKind::Int(8080), 11)], 12),
                             span: sp(13),
                         },
-                        // Out-of-range literal -> E0301
                         Stmt::Let {
                             name: "_bad_lit".into(),
                             mutable: false,
@@ -4348,15 +7619,17 @@ mod tests {
                             value: call(ident("Port", 14), vec![e(ExprKind::Int(70000), 15)], 16),
                             span: sp(17),
                         },
-                        // Empty string literal -> E0301
                         Stmt::Let {
                             name: "_bad_str".into(),
                             mutable: false,
                             ty: None,
-                            value: call(ident("NonEmpty", 18), vec![e(ExprKind::Str("".into()), 19)], 20),
+                            value: call(
+                                ident("NonEmpty", 18),
+                                vec![e(ExprKind::Str("".into()), 19)],
+                                20,
+                            ),
                             span: sp(21),
                         },
-                        // Non-literal variable -> E0302
                         Stmt::Let {
                             name: "_runtime".into(),
                             mutable: false,
@@ -4364,7 +7637,6 @@ mod tests {
                             value: call(ident("Port", 22), vec![ident("raw", 23)], 24),
                             span: sp(25),
                         },
-                        // Runtime parse -> Result[Port, Str]
                         Stmt::Let {
                             name: "_parsed".into(),
                             mutable: false,
@@ -4373,7 +7645,11 @@ mod tests {
                                 vec![te("Port", 26), te("Str", 27)],
                                 28,
                             )),
-                            value: call(field(ident("Port", 29), "parse", 30), vec![ident("raw", 31)], 32),
+                            value: call(
+                                field(ident("Port", 29), "parse", 30),
+                                vec![ident("raw", 31)],
+                                32,
+                            ),
                             span: sp(33),
                         },
                     ],
@@ -4392,6 +7668,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "NonZero".into(),
                     distinct: true,
                     base: te("Int", 2),
@@ -4414,7 +7691,6 @@ mod tests {
                     None,
                     vec![],
                     vec![
-                        // Safe: non-zero literal
                         Stmt::Let {
                             name: "_ok1".into(),
                             mutable: false,
@@ -4422,7 +7698,6 @@ mod tests {
                             value: bin(BinOp::Div, ident("a", 11), e(ExprKind::Int(2), 12), 13),
                             span: sp(14),
                         },
-                        // Safe: NonZero refined divisor
                         Stmt::Let {
                             name: "_ok2".into(),
                             mutable: false,
@@ -4430,7 +7705,6 @@ mod tests {
                             value: bin(BinOp::Div, ident("a", 15), ident("nz", 16), 17),
                             span: sp(18),
                         },
-                        // Unsafe: literal 0 -> E0303
                         Stmt::Let {
                             name: "_bad1".into(),
                             mutable: false,
@@ -4438,7 +7712,6 @@ mod tests {
                             value: bin(BinOp::Div, ident("a", 19), e(ExprKind::Int(0), 20), 21),
                             span: sp(22),
                         },
-                        // Unsafe: unrefined Int -> E0303
                         Stmt::Let {
                             name: "_bad2".into(),
                             mutable: false,
@@ -4460,7 +7733,9 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::Enum(EnumDecl {
+                    is_pub: false,
                     name: "Color".into(),
+                    type_params: vec![],
                     variants: vec![
                         Variant {
                             name: "Red".into(),
@@ -4490,7 +7765,6 @@ mod tests {
                     None,
                     vec![],
                     vec![
-                        // Missing Blue -> E0205
                         Stmt::Let {
                             name: "x".into(),
                             mutable: false,
@@ -4525,7 +7799,6 @@ mod tests {
                             ),
                             span: sp(20),
                         },
-                        // Exhaustive Option match
                         Stmt::Let {
                             name: "y".into(),
                             mutable: false,
@@ -4573,7 +7846,10 @@ mod tests {
         let e0205: Vec<&Diagnostic> = diags.items.iter().filter(|d| d.code == "E0205").collect();
         assert_eq!(e0205.len(), 1);
         assert!(e0205[0].hint.as_ref().unwrap().contains("Color.Blue"));
-        assert_eq!(checked.node_types.get(&Checker::span_key(sp(22))), Some(&Type::Int));
+        assert_eq!(
+            checked.node_types.get(&Checker::span_key(sp(22))),
+            Some(&Type::Int)
+        );
     }
 
     #[test]
@@ -4581,6 +7857,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::ErrorDecl(ErrorDecl {
+                    is_pub: false,
                     name: "AppErr".into(),
                     variants: vec![Variant {
                         name: "Boom".into(),
@@ -4601,8 +7878,6 @@ mod tests {
                     }],
                     3,
                 ),
-                // Pure fn calling Io.println (E0401), calling may_fail without handling (E0403),
-                // calling may_fail with ? without ! AppErr (E0402), and using with Clock.fixed (OK!)
                 simple_fn(
                     "pure_caller",
                     vec![],
@@ -4641,17 +7916,24 @@ mod tests {
                                     span: sp(22),
                                 }],
                                 body: Block {
-                                    stmts: vec![Stmt::Let {
-                                        name: "now".into(),
-                                        mutable: false,
-                                        ty: None,
-                                        value: call(field(ident("Clock", 23), "now_ms", 24), vec![], 25),
-                                        span: sp(26),
-                                    }, Stmt::Expr(call(
-                                        ident("assert_eq", 27),
-                                        vec![ident("now", 28), e(ExprKind::Int(1000), 29)],
-                                        30,
-                                    ))],
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            name: "now".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            value: call(
+                                                field(ident("Clock", 23), "now_ms", 24),
+                                                vec![],
+                                                25,
+                                            ),
+                                            span: sp(26),
+                                        },
+                                        Stmt::Expr(call(
+                                            ident("assert_eq", 27),
+                                            vec![ident("now", 28), e(ExprKind::Int(1000), 29)],
+                                            30,
+                                        )),
+                                    ],
                                     span: sp(31),
                                 },
                             },
@@ -4666,7 +7948,12 @@ mod tests {
         assert!(has_code(&diags, "E0401"));
         assert!(has_code(&diags, "E0402"));
         assert!(has_code(&diags, "E0403"));
-        assert_eq!(diags.items.len(), 3, "expected exactly E0401, E0402, E0403: {:?}", diags.items);
+        assert_eq!(
+            diags.items.len(),
+            3,
+            "expected exactly E0401, E0402, E0403: {:?}",
+            diags.items
+        );
         assert_eq!(
             checked.node_errors.get(&Checker::span_key(sp(15))),
             Some(&Type::Error("AppErr".into()))
@@ -4675,7 +7962,7 @@ mod tests {
 
     #[test]
     fn test_catch_and_null_coalesce_and_contracts() {
-        let mut f = match simple_fn(
+        let mut f = simple_fn_decl(
             "inc_pos",
             vec![("x", te("Int", 2), 3)],
             Some(te("Int", 4)),
@@ -4686,10 +7973,7 @@ mod tests {
                 span: sp(9),
             }],
             1,
-        ) {
-            Item::Fn(fd) => fd,
-            _ => unreachable!(),
-        };
+        );
         f.requires = vec![bin(BinOp::Gt, ident("x", 10), e(ExprKind::Int(0), 11), 12)];
         f.ensures = vec![bin(BinOp::Gt, ident("result", 13), ident("x", 14), 15)];
 
@@ -4770,13 +8054,11 @@ mod tests {
                         value: e(ExprKind::List(vec![e(ExprKind::Int(1), 2)]), 3),
                         span: sp(4),
                     },
-                    // immut.push(2) -> E0203
                     Stmt::Expr(call(
                         field(ident("immut", 5), "push", 6),
                         vec![e(ExprKind::Int(2), 7)],
                         8,
                     )),
-                    // immut[0] has type Option[Int]
                     Stmt::Let {
                         name: "item".into(),
                         mutable: false,
@@ -4810,7 +8092,7 @@ mod tests {
 
     #[test]
     fn test_impure_contract_rejected_e0401() {
-        let mut f = match simple_fn(
+        let mut f = simple_fn_decl(
             "bad_contract",
             vec![("x", te("Int", 2), 3)],
             Some(te("Int", 4)),
@@ -4821,10 +8103,7 @@ mod tests {
                 span: sp(6),
             }],
             1,
-        ) {
-            Item::Fn(fd) => fd,
-            _ => unreachable!(),
-        };
+        );
         f.requires = vec![bin(
             BinOp::Gt,
             call(field(ident("Clock", 7), "now_ms", 8), vec![], 9),
@@ -4845,7 +8124,11 @@ mod tests {
                 "exh",
                 vec![
                     ("b", te("Bool", 2), 3),
-                    ("r", te_generic("Result", vec![te("Int", 4), te("Str", 5)], 6), 7),
+                    (
+                        "r",
+                        te_generic("Result", vec![te("Int", 4), te("Str", 5)], 6),
+                        7,
+                    ),
                 ],
                 None,
                 None,
@@ -4894,7 +8177,9 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::Struct(StructDecl {
+                    is_pub: false,
                     name: "Counter".into(),
+                    type_params: vec![],
                     fields: vec![
                         Field {
                             name: "n".into(),
@@ -4910,7 +8195,9 @@ mod tests {
                     span: sp(1),
                 }),
                 Item::Enum(EnumDecl {
+                    is_pub: false,
                     name: "Status".into(),
+                    type_params: vec![],
                     variants: vec![
                         Variant {
                             name: "Active".into(),
@@ -4943,6 +8230,7 @@ mod tests {
                             value: e(
                                 ExprKind::StructLit {
                                     name: "Counter".into(),
+                                    type_args: vec![],
                                     fields: vec![
                                         ("n".into(), e(ExprKind::Int(-5), 12)),
                                         ("label".into(), e(ExprKind::Str(" hi ".into()), 13)),
@@ -5088,7 +8376,10 @@ mod tests {
         };
         let (checked, diags) = check(&prog);
         assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.items);
-        assert_eq!(checked.node_types.get(&Checker::span_key(sp(75))), Some(&Type::Str));
+        assert_eq!(
+            checked.node_types.get(&Checker::span_key(sp(75))),
+            Some(&Type::Str)
+        );
     }
 
     #[test]
@@ -5096,6 +8387,7 @@ mod tests {
         let prog = Program {
             items: vec![
                 Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
                     name: "Pos".into(),
                     distinct: true,
                     base: te("Int", 2),
@@ -5131,7 +8423,12 @@ mod tests {
                             body: Block {
                                 stmts: vec![Stmt::Expr(call(
                                     ident("assert", 9),
-                                    vec![bin(BinOp::Gte, ident("i", 10), e(ExprKind::Int(0), 11), 12)],
+                                    vec![bin(
+                                        BinOp::Gte,
+                                        ident("i", 10),
+                                        e(ExprKind::Int(0), 11),
+                                        12,
+                                    )],
                                     13,
                                 ))],
                                 span: sp(14),
@@ -5234,5 +8531,1326 @@ mod tests {
         };
         let (_, diags) = check(&prog);
         assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.items);
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.2 Tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_v02_import_noop_and_pub_flags() {
+        let mut f = simple_fn_decl("helper", vec![], Some(te("Int", 2)), None, vec![], vec![
+            Stmt::Return { value: Some(e(ExprKind::Int(1), 3)), span: sp(4) }
+        ], 1);
+        f.is_pub = true;
+        let prog = Program {
+            items: vec![
+                Item::Import(ImportDecl {
+                    path: "./other.mon".into(),
+                    alias: Some("other".into()),
+                    span: sp(10),
+                }),
+                Item::Fn(f),
+            ],
+        };
+        let (_, diags) = check(&prog);
+        assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.items);
+    }
+
+    #[test]
+    fn test_v02_int32_and_byte_literals_methods_and_no_coercion() {
+        let prog = Program {
+            items: vec![simple_fn(
+                "num_types",
+                vec![("x", te("Int", 2), 3)],
+                None,
+                None,
+                vec![],
+                vec![
+                    // Valid Int32 and Byte literals
+                    Stmt::Let {
+                        name: "a".into(),
+                        mutable: false,
+                        ty: Some(te("Int32", 4)),
+                        value: call(ident("Int32", 5), vec![e(ExprKind::Int(42), 6)], 7),
+                        span: sp(8),
+                    },
+                    Stmt::Let {
+                        name: "_b".into(),
+                        mutable: false,
+                        ty: Some(te("Byte", 9)),
+                        value: call(ident("Byte", 10), vec![e(ExprKind::Int(255), 11)], 12),
+                        span: sp(13),
+                    },
+                    // Out-of-range Int32 -> E0301
+                    Stmt::Let {
+                        name: "_bad_i32_hi".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(ident("Int32", 14), vec![e(ExprKind::Int(2_147_483_648), 15)], 16),
+                        span: sp(17),
+                    },
+                    // Out-of-range Byte -> E0301
+                    Stmt::Let {
+                        name: "_bad_byte".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(ident("Byte", 18), vec![e(ExprKind::Int(256), 19)], 20),
+                        span: sp(21),
+                    },
+                    // Non-literal Int32 -> E0302
+                    Stmt::Let {
+                        name: "_nonlit_i32".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(ident("Int32", 22), vec![ident("x", 23)], 24),
+                        span: sp(25),
+                    },
+                    // Non-literal Byte -> E0302
+                    Stmt::Let {
+                        name: "_nonlit_byte".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(ident("Byte", 26), vec![ident("x", 27)], 28),
+                        span: sp(29),
+                    },
+                    // Valid conversions & parse
+                    Stmt::Let {
+                        name: "i32_from".into(),
+                        mutable: false,
+                        ty: Some(te("Int32", 30)),
+                        value: call(field(ident("Int32", 31), "from_int", 32), vec![ident("x", 33)], 34),
+                        span: sp(35),
+                    },
+                    Stmt::Let {
+                        name: "_as_int".into(),
+                        mutable: false,
+                        ty: Some(te("Int", 36)),
+                        value: call(field(ident("Int32", 37), "to_int", 38), vec![ident("i32_from", 39)], 40),
+                        span: sp(41),
+                    },
+                    Stmt::Let {
+                        name: "_as_str".into(),
+                        mutable: false,
+                        ty: Some(te("Str", 42)),
+                        value: call(field(ident("Int32", 43), "to_str", 44), vec![ident("a", 45)], 46),
+                        span: sp(47),
+                    },
+                    Stmt::Let {
+                        name: "_parsed".into(),
+                        mutable: false,
+                        ty: Some(te_generic("Result", vec![te("Int32", 48), te("Str", 49)], 50)),
+                        value: call(field(ident("Int32", 51), "parse", 52), vec![e(ExprKind::Str("12".into()), 53)], 54),
+                        span: sp(55),
+                    },
+                    Stmt::Let {
+                        name: "bf".into(),
+                        mutable: false,
+                        ty: Some(te("Byte", 56)),
+                        value: call(field(ident("Byte", 57), "from_int", 58), vec![ident("x", 59)], 60),
+                        span: sp(61),
+                    },
+                    Stmt::Let {
+                        name: "_bi".into(),
+                        mutable: false,
+                        ty: Some(te("Int", 62)),
+                        value: call(field(ident("Byte", 63), "to_int", 64), vec![ident("bf", 65)], 66),
+                        span: sp(67),
+                    },
+                    Stmt::Let {
+                        name: "_bs".into(),
+                        mutable: false,
+                        ty: Some(te("Str", 68)),
+                        value: call(field(ident("Byte", 69), "to_str", 70), vec![ident("bf", 71)], 72),
+                        span: sp(73),
+                    },
+                    // Zero implicit coercion: Int32 + Int -> E0204, Byte == Int -> E0204
+                    Stmt::Let {
+                        name: "_bad_coerce1".into(),
+                        mutable: false,
+                        ty: None,
+                        value: bin(BinOp::Add, ident("a", 74), ident("x", 75), 76),
+                        span: sp(77),
+                    },
+                    Stmt::Let {
+                        name: "_bad_coerce2".into(),
+                        mutable: false,
+                        ty: None,
+                        value: bin(BinOp::Eq, ident("bf", 78), ident("x", 79), 80),
+                        span: sp(81),
+                    },
+                ],
+                1,
+            )],
+        };
+        let (_, diags) = check(&prog);
+        assert_eq!(diags.items.iter().filter(|d| d.code == "E0301").count(), 2);
+        assert_eq!(diags.items.iter().filter(|d| d.code == "E0302").count(), 2);
+        assert_eq!(diags.items.iter().filter(|d| d.code == "E0204").count(), 2);
+    }
+
+    #[test]
+    fn test_v02_int32_arithmetic_and_nonzero_division_e0303() {
+        let prog = Program {
+            items: vec![
+                Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
+                    name: "NonZero32".into(),
+                    distinct: true,
+                    base: te("Int32", 2),
+                    refinement: Some(Refinement::Predicate {
+                        target: RefineTarget::It,
+                        op: BinOp::Neq,
+                        value: 0,
+                        span: sp(3),
+                    }),
+                    span: sp(1),
+                }),
+                simple_fn(
+                    "i32_math",
+                    vec![
+                        ("a", te("Int32", 5), 6),
+                        ("b", te("Int32", 7), 8),
+                        ("nz", te("NonZero32", 9), 10),
+                    ],
+                    Some(te("Bool", 11)),
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "sum".into(),
+                            mutable: false,
+                            ty: Some(te("Int32", 12)),
+                            value: bin(BinOp::Add, ident("a", 13), ident("b", 14), 15),
+                            span: sp(16),
+                        },
+                        Stmt::Let {
+                            name: "_q_lit".into(),
+                            mutable: false,
+                            ty: Some(te("Int32", 17)),
+                            value: bin(
+                                BinOp::Div,
+                                ident("sum", 18),
+                                call(ident("Int32", 19), vec![e(ExprKind::Int(2), 20)], 21),
+                                22,
+                            ),
+                            span: sp(23),
+                        },
+                        Stmt::Let {
+                            name: "_q_nz".into(),
+                            mutable: false,
+                            ty: Some(te("Int32", 24)),
+                            value: bin(BinOp::Mod, ident("a", 25), ident("nz", 26), 27),
+                            span: sp(28),
+                        },
+                        // Division by Int32(0) -> E0303
+                        Stmt::Let {
+                            name: "_bad_zero".into(),
+                            mutable: false,
+                            ty: None,
+                            value: bin(
+                                BinOp::Div,
+                                ident("a", 29),
+                                call(ident("Int32", 30), vec![e(ExprKind::Int(0), 31)], 32),
+                                33,
+                            ),
+                            span: sp(34),
+                        },
+                        // Division by unrefined Int32 -> E0303
+                        Stmt::Let {
+                            name: "_bad_unverified".into(),
+                            mutable: false,
+                            ty: None,
+                            value: bin(BinOp::Div, ident("a", 35), ident("b", 36), 37),
+                            span: sp(38),
+                        },
+                        Stmt::Return {
+                            value: Some(bin(BinOp::Lt, ident("a", 39), ident("b", 40), 41)),
+                            span: sp(42),
+                        },
+                    ],
+                    4,
+                ),
+            ],
+        };
+        let (_, diags) = check(&prog);
+        assert_eq!(diags.items.iter().filter(|d| d.code == "E0303").count(), 2);
+        assert!(!has_code(&diags, "E0204"));
+    }
+
+    #[test]
+    fn test_v02_impl_methods_associated_and_mut_self_e0203() {
+        let prog = Program {
+            items: vec![
+                Item::Struct(StructDecl {
+                    is_pub: true,
+                    name: "User".into(),
+                    type_params: vec![],
+                    fields: vec![Field {
+                        name: "name".into(),
+                        ty: te("Str", 2),
+                        span: sp(2),
+                    }],
+                    span: sp(1),
+                }),
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: None,
+                    target: te("User", 3),
+                    methods: vec![
+                        FnDecl {
+                            is_pub: true,
+                            name: "new".into(),
+                            type_params: vec![],
+                            params: vec![param("name", false, te("Str", 4), 5)],
+                            ret_type: Some(te("User", 6)),
+                            err_type: None,
+                            uses: vec![],
+                            requires: vec![],
+                            ensures: vec![],
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(e(
+                                        ExprKind::StructLit {
+                                            name: "User".into(),
+                                            type_args: vec![],
+                                            fields: vec![("name".into(), ident("name", 7))],
+                                        },
+                                        8,
+                                    )),
+                                    span: sp(9),
+                                }],
+                                span: sp(10),
+                            },
+                            span: sp(11),
+                        },
+                        FnDecl {
+                            is_pub: true,
+                            name: "greet".into(),
+                            type_params: vec![],
+                            params: vec![self_param(false, 12)],
+                            ret_type: Some(te("Str", 13)),
+                            err_type: None,
+                            uses: vec![],
+                            requires: vec![],
+                            ensures: vec![],
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(field(ident("self", 14), "name", 15)),
+                                    span: sp(16),
+                                }],
+                                span: sp(17),
+                            },
+                            span: sp(18),
+                        },
+                        FnDecl {
+                            is_pub: true,
+                            name: "rename".into(),
+                            type_params: vec![],
+                            params: vec![self_param(true, 19), param("next", false, te("Str", 20), 21)],
+                            ret_type: None,
+                            err_type: None,
+                            uses: vec![],
+                            requires: vec![],
+                            ensures: vec![],
+                            body: Block {
+                                stmts: vec![Stmt::Assign {
+                                    target: field(ident("self", 22), "name", 23),
+                                    value: ident("next", 24),
+                                    span: sp(25),
+                                }],
+                                span: sp(26),
+                            },
+                            span: sp(27),
+                        },
+                    ],
+                    span: sp(28),
+                }),
+                simple_fn(
+                    "use_user",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "u".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("User", 30), "new", 31),
+                                vec![e(ExprKind::Str("Alice".into()), 32)],
+                                33,
+                            ),
+                            span: sp(34),
+                        },
+                        Stmt::Let {
+                            name: "_g".into(),
+                            mutable: false,
+                            ty: Some(te("Str", 35)),
+                            value: call(field(ident("u", 36), "greet", 37), vec![], 38),
+                            span: sp(39),
+                        },
+                        // Calling mut self on immutable binding -> E0203
+                        Stmt::Expr(call(
+                            field(ident("u", 40), "rename", 41),
+                            vec![e(ExprKind::Str("Bob".into()), 42)],
+                            43,
+                        )),
+                        Stmt::Let {
+                            name: "mu".into(),
+                            mutable: true,
+                            ty: None,
+                            value: call(
+                                field(ident("User", 44), "new", 45),
+                                vec![e(ExprKind::Str("Carol".into()), 46)],
+                                47,
+                            ),
+                            span: sp(48),
+                        },
+                        Stmt::Expr(call(
+                            field(ident("mu", 49), "rename", 50),
+                            vec![e(ExprKind::Str("Dave".into()), 51)],
+                            52,
+                        )),
+                    ],
+                    29,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 1, "expected 1 E0203 error, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0203"));
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(33))),
+            Some(&("User".to_string(), "new".to_string()))
+        );
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(38))),
+            Some(&("User".to_string(), "greet".to_string()))
+        );
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(52))),
+            Some(&("User".to_string(), "rename".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_v02_traits_and_impl_conformance_e0102_e0103() {
+        let prog = Program {
+            items: vec![
+                Item::Trait(TraitDecl {
+                    is_pub: true,
+                    name: "Summarizable".into(),
+                    methods: vec![TraitMethod {
+                        name: "summarize".into(),
+                        params: vec![self_param(false, 2)],
+                        ret_type: Some(te("Str", 3)),
+                        err_type: None,
+                        uses: vec![],
+                        span: sp(4),
+                    }],
+                    span: sp(1),
+                }),
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Good".into(),
+                    type_params: vec![],
+                    fields: vec![Field {
+                        name: "title".into(),
+                        ty: te("Str", 6),
+                        span: sp(6),
+                    }],
+                    span: sp(5),
+                }),
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "MissingMethod".into(),
+                    type_params: vec![],
+                    fields: vec![],
+                    span: sp(7),
+                }),
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "BadSig".into(),
+                    type_params: vec![],
+                    fields: vec![],
+                    span: sp(8),
+                }),
+                // Good impl
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: Some("Summarizable".into()),
+                    target: te("Good", 9),
+                    methods: vec![FnDecl {
+                        is_pub: false,
+                        name: "summarize".into(),
+                        type_params: vec![],
+                        params: vec![self_param(false, 10)],
+                        ret_type: Some(te("Str", 11)),
+                        err_type: None,
+                        uses: vec![],
+                        requires: vec![],
+                        ensures: vec![],
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(field(ident("self", 12), "title", 13)),
+                                span: sp(14),
+                            }],
+                            span: sp(15),
+                        },
+                        span: sp(16),
+                    }],
+                    span: sp(17),
+                }),
+                // Missing method -> E0103
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: Some("Summarizable".into()),
+                    target: te("MissingMethod", 18),
+                    methods: vec![],
+                    span: sp(19),
+                }),
+                // Wrong return type + extra uses -> E0103
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: Some("Summarizable".into()),
+                    target: te("BadSig", 20),
+                    methods: vec![FnDecl {
+                        is_pub: false,
+                        name: "summarize".into(),
+                        type_params: vec![],
+                        params: vec![self_param(true, 21)],
+                        ret_type: Some(te("Int", 22)),
+                        err_type: None,
+                        uses: vec!["Io".into()],
+                        requires: vec![],
+                        ensures: vec![],
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(e(ExprKind::Int(1), 23)),
+                                span: sp(24),
+                            }],
+                            span: sp(25),
+                        },
+                        span: sp(26),
+                    }],
+                    span: sp(27),
+                }),
+                // Unknown trait -> E0102
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: Some("NoSuchTrait".into()),
+                    target: te("Good", 28),
+                    methods: vec![],
+                    span: sp(29),
+                }),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert!(checked.traits.contains_key("Summarizable"));
+        assert!(checked
+            .trait_impls
+            .contains(&("Good".to_string(), "Summarizable".to_string())));
+        assert!(has_code(&diags, "E0102"));
+        assert!(diags.items.iter().filter(|d| d.code == "E0103").count() >= 3);
+    }
+
+    #[test]
+    fn test_v02_generics_inference_bounds_e0206_and_trait_calls() {
+        let prog = Program {
+            items: vec![
+                Item::Trait(TraitDecl {
+                    is_pub: false,
+                    name: "Summarizable".into(),
+                    methods: vec![TraitMethod {
+                        name: "summarize".into(),
+                        params: vec![self_param(false, 2)],
+                        ret_type: Some(te("Str", 3)),
+                        err_type: None,
+                        uses: vec![],
+                        span: sp(4),
+                    }],
+                    span: sp(1),
+                }),
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Article".into(),
+                    type_params: vec![],
+                    fields: vec![Field {
+                        name: "headline".into(),
+                        ty: te("Str", 6),
+                        span: sp(6),
+                    }],
+                    span: sp(5),
+                }),
+                Item::Impl(ImplDecl {
+                    type_params: vec![],
+                    trait_name: Some("Summarizable".into()),
+                    target: te("Article", 7),
+                    methods: vec![FnDecl {
+                        is_pub: false,
+                        name: "summarize".into(),
+                        type_params: vec![],
+                        params: vec![self_param(false, 8)],
+                        ret_type: Some(te("Str", 9)),
+                        err_type: None,
+                        uses: vec![],
+                        requires: vec![],
+                        ensures: vec![],
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(field(ident("self", 10), "headline", 11)),
+                                span: sp(12),
+                            }],
+                            span: sp(13),
+                        },
+                        span: sp(14),
+                    }],
+                    span: sp(15),
+                }),
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Box".into(),
+                    type_params: vec![TypeParam {
+                        name: "T".into(),
+                        bound: None,
+                        span: sp(16),
+                    }],
+                    fields: vec![Field {
+                        name: "val".into(),
+                        ty: te("T", 17),
+                        span: sp(17),
+                    }],
+                    span: sp(18),
+                }),
+                Item::Fn(FnDecl {
+                    is_pub: false,
+                    name: "show".into(),
+                    type_params: vec![TypeParam {
+                        name: "T".into(),
+                        bound: Some("Summarizable".into()),
+                        span: sp(19),
+                    }],
+                    params: vec![param("item", false, te("T", 20), 21)],
+                    ret_type: Some(te("Str", 22)),
+                    err_type: None,
+                    uses: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Block {
+                        stmts: vec![Stmt::Return {
+                            value: Some(call(
+                                field(ident("item", 23), "summarize", 24),
+                                vec![],
+                                25,
+                            )),
+                            span: sp(26),
+                        }],
+                        span: sp(27),
+                    },
+                    span: sp(28),
+                }),
+                simple_fn(
+                    "caller",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "art".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::StructLit {
+                                    name: "Article".into(),
+                                    type_args: vec![],
+                                    fields: vec![(
+                                        "headline".into(),
+                                        e(ExprKind::Str("News".into()), 30),
+                                    )],
+                                },
+                                31,
+                            ),
+                            span: sp(32),
+                        },
+                        // Valid generic call with trait bound (inferred T = Article)
+                        Stmt::Let {
+                            name: "_s".into(),
+                            mutable: false,
+                            ty: Some(te("Str", 33)),
+                            value: call(ident("show", 34), vec![ident("art", 35)], 36),
+                            span: sp(37),
+                        },
+                        // Invalid generic call: Int does not implement Summarizable -> E0206
+                        Stmt::Let {
+                            name: "_bad".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(ident("show", 38), vec![e(ExprKind::Int(123), 39)], 40),
+                            span: sp(41),
+                        },
+                        // Generic struct inferred + explicit
+                        Stmt::Let {
+                            name: "b1".into(),
+                            mutable: false,
+                            ty: Some(te_generic("Box", vec![te("Int", 42)], 43)),
+                            value: e(
+                                ExprKind::StructLit {
+                                    name: "Box".into(),
+                                    type_args: vec![],
+                                    fields: vec![("val".into(), e(ExprKind::Int(7), 44))],
+                                },
+                                45,
+                            ),
+                            span: sp(46),
+                        },
+                        Stmt::Let {
+                            name: "_v".into(),
+                            mutable: false,
+                            ty: Some(te("Int", 47)),
+                            value: field(ident("b1", 48), "val", 49),
+                            span: sp(50),
+                        },
+                    ],
+                    29,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 1, "expected 1 E0206 error, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0206"));
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(25))),
+            Some(&("T".to_string(), "summarize".to_string()))
+        );
+        assert_eq!(
+            checked.generic_calls.get(&Checker::span_key(sp(36))),
+            Some(&vec![Type::Struct("Article".into())])
+        );
+        assert_eq!(
+            checked.generic_calls.get(&Checker::span_key(sp(45))),
+            Some(&vec![Type::Int])
+        );
+    }
+
+    #[test]
+    fn test_v02_map_and_set_methods_and_mut_e0203() {
+        let prog = Program {
+            items: vec![simple_fn(
+                "collections",
+                vec![],
+                None,
+                None,
+                vec![],
+                vec![
+                    Stmt::Let {
+                        name: "m".into(),
+                        mutable: true,
+                        ty: Some(te_generic("Map", vec![te("Str", 2), te("Int", 3)], 4)),
+                        value: call(field(ident("Map", 5), "new", 6), vec![], 7),
+                        span: sp(8),
+                    },
+                    Stmt::Expr(call(
+                        field(ident("m", 9), "set", 10),
+                        vec![e(ExprKind::Str("k".into()), 11), e(ExprKind::Int(1), 12)],
+                        13,
+                    )),
+                    Stmt::Let {
+                        name: "_v".into(),
+                        mutable: false,
+                        ty: Some(te_generic("Option", vec![te("Int", 14)], 15)),
+                        value: call(
+                            field(ident("m", 16), "get", 17),
+                            vec![e(ExprKind::Str("k".into()), 18)],
+                            19,
+                        ),
+                        span: sp(20),
+                    },
+                    Stmt::Let {
+                        name: "_ks".into(),
+                        mutable: false,
+                        ty: Some(te_generic("List", vec![te("Str", 21)], 22)),
+                        value: call(field(ident("m", 23), "keys", 24), vec![], 25),
+                        span: sp(26),
+                    },
+                    Stmt::Let {
+                        name: "immut_s".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call_generic(
+                            field(ident("Set", 27), "new", 28),
+                            vec![te("Str", 29)],
+                            vec![],
+                            30,
+                        ),
+                        span: sp(31),
+                    },
+                    // Calling mutating insert on immutable Set -> E0203
+                    Stmt::Expr(call(
+                        field(ident("immut_s", 32), "insert", 33),
+                        vec![e(ExprKind::Str("a".into()), 34)],
+                        35,
+                    )),
+                    Stmt::Let {
+                        name: "_has".into(),
+                        mutable: false,
+                        ty: Some(te("Bool", 36)),
+                        value: call(
+                            field(ident("immut_s", 37), "has", 38),
+                            vec![e(ExprKind::Str("a".into()), 39)],
+                            40,
+                        ),
+                        span: sp(41),
+                    },
+                    Stmt::Let {
+                        name: "_slen".into(),
+                        mutable: false,
+                        ty: Some(te("Int", 42)),
+                        value: call(field(ident("immut_s", 43), "len", 44), vec![], 45),
+                        span: sp(46),
+                    },
+                ],
+                1,
+            )],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 1, "expected 1 E0203 error, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0203"));
+        assert_eq!(
+            checked.generic_calls.get(&Checker::span_key(sp(7))),
+            Some(&vec![Type::Str, Type::Int])
+        );
+        assert_eq!(
+            checked.generic_calls.get(&Checker::span_key(sp(30))),
+            Some(&vec![Type::Str])
+        );
+    }
+
+    #[test]
+    fn test_v02_json_encode_decode_and_net_capability() {
+        let prog = Program {
+            items: vec![
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Config".into(),
+                    type_params: vec![],
+                    fields: vec![Field {
+                        name: "port".into(),
+                        ty: te("Int32", 2),
+                        span: sp(2),
+                    }],
+                    span: sp(1),
+                }),
+                simple_fn(
+                    "fetch_and_parse",
+                    vec![],
+                    Some(te_generic("Result", vec![te("Config", 4), te("Str", 5)], 6)),
+                    None,
+                    vec!["Net"],
+                    vec![
+                        Stmt::Let {
+                            name: "cfg".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::StructLit {
+                                    name: "Config".into(),
+                                    type_args: vec![],
+                                    fields: vec![(
+                                        "port".into(),
+                                        call(ident("Int32", 7), vec![e(ExprKind::Int(8080), 8)], 9),
+                                    )],
+                                },
+                                10,
+                            ),
+                            span: sp(11),
+                        },
+                        Stmt::Let {
+                            name: "_raw_json".into(),
+                            mutable: false,
+                            ty: Some(te("Str", 12)),
+                            value: call(
+                                field(ident("Json", 13), "encode", 14),
+                                vec![ident("cfg", 15)],
+                                16,
+                            ),
+                            span: sp(17),
+                        },
+                        Stmt::Let {
+                            name: "_resp".into(),
+                            mutable: false,
+                            ty: Some(te_generic("Result", vec![te("Str", 18), te("Str", 19)], 20)),
+                            value: call(
+                                field(ident("Net", 21), "http_get", 22),
+                                vec![e(ExprKind::Str("https://example.com".into()), 23)],
+                                24,
+                            ),
+                            span: sp(25),
+                        },
+                        Stmt::Return {
+                            value: Some(call_generic(
+                                field(ident("Json", 26), "decode", 27),
+                                vec![te("Config", 28)],
+                                vec![e(ExprKind::Str("{\"port\":8080}".into()), 29)],
+                                30,
+                            )),
+                            span: sp(31),
+                        },
+                    ],
+                    3,
+                ),
+                // Pure function calling Net.http_post without uses (Net) -> E0401,
+                // plus with Net.mock(...) -> OK!
+                simple_fn(
+                    "pure_net_check",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Expr(call(
+                            field(ident("Net", 40), "http_post", 41),
+                            vec![
+                                e(ExprKind::Str("u".into()), 42),
+                                e(ExprKind::Str("b".into()), 43),
+                            ],
+                            44,
+                        )),
+                        Stmt::Expr(e(
+                            ExprKind::With {
+                                overrides: vec![CapOverride {
+                                    cap: "Net".into(),
+                                    method: "mock".into(),
+                                    args: vec![
+                                        e(ExprKind::Str("u".into()), 45),
+                                        e(ExprKind::Str("ok".into()), 46),
+                                    ],
+                                    span: sp(47),
+                                }],
+                                body: Block {
+                                    stmts: vec![Stmt::Expr(call(
+                                        field(ident("Net", 48), "http_get", 49),
+                                        vec![e(ExprKind::Str("u".into()), 50)],
+                                        51,
+                                    ))],
+                                    span: sp(52),
+                                },
+                            },
+                            53,
+                        )),
+                    ],
+                    39,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 1, "expected 1 E0401 error, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0401"));
+        assert!(checked.json_types.contains(&Type::Struct("Config".into())));
+    }
+
+    #[test]
+    fn test_v02_structured_concurrency_scope_and_spawn_e0404_e0405() {
+        let prog = Program {
+            items: vec![
+                // Valid scope/spawn/join
+                simple_fn(
+                    "concurrent_ok",
+                    vec![],
+                    Some(te("Int", 2)),
+                    None,
+                    vec!["Io"],
+                    vec![Stmt::Return {
+                        value: Some(e(
+                            ExprKind::Scope {
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            name: "t".into(),
+                                            mutable: false,
+                                            ty: Some(te_generic("Task", vec![te("Int", 3)], 4)),
+                                            value: e(
+                                                ExprKind::Spawn {
+                                                    expr: Box::new(e(ExprKind::Int(42), 5)),
+                                                },
+                                                6,
+                                            ),
+                                            span: sp(7),
+                                        },
+                                        Stmt::Expr(call(
+                                            field(ident("t", 8), "join", 9),
+                                            vec![],
+                                            10,
+                                        )),
+                                    ],
+                                    span: sp(11),
+                                },
+                            },
+                            12,
+                        )),
+                        span: sp(13),
+                    }],
+                    1,
+                ),
+                // spawn outside scope -> E0404, returning Task from scope -> E0405
+                simple_fn(
+                    "concurrent_bad",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "_bad_outside".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Spawn {
+                                    expr: Box::new(e(ExprKind::Int(1), 20)),
+                                },
+                                21,
+                            ),
+                            span: sp(22),
+                        },
+                        Stmt::Let {
+                            name: "_escaped".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Scope {
+                                    body: Block {
+                                        stmts: vec![Stmt::Expr(e(
+                                            ExprKind::Spawn {
+                                                expr: Box::new(e(ExprKind::Int(2), 23)),
+                                            },
+                                            24,
+                                        ))],
+                                        span: sp(25),
+                                    },
+                                },
+                                26,
+                            ),
+                            span: sp(27),
+                        },
+                    ],
+                    19,
+                ),
+                // Function returning Task[Int] -> E0405
+                simple_fn(
+                    "bad_ret_task",
+                    vec![],
+                    Some(te_generic("Task", vec![te("Int", 30)], 31)),
+                    None,
+                    vec![],
+                    vec![Stmt::Return {
+                        value: Some(e(
+                            ExprKind::Scope {
+                                body: Block {
+                                    stmts: vec![Stmt::Expr(e(
+                                        ExprKind::Spawn {
+                                            expr: Box::new(e(ExprKind::Int(3), 32)),
+                                        },
+                                        33,
+                                    ))],
+                                    span: sp(34),
+                                },
+                            },
+                            35,
+                        )),
+                        span: sp(36),
+                    }],
+                    29,
+                ),
+            ],
+        };
+        let (_, diags) = check(&prog);
+        assert!(has_code(&diags, "E0404"));
+        assert!(diags.items.iter().filter(|d| d.code == "E0405").count() >= 3);
+    }
+
+    #[test]
+    fn test_v02_generic_impl_and_enum_and_task_outer_assign() {
+        let prog = Program {
+            items: vec![
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Box".into(),
+                    type_params: vec![TypeParam {
+                        name: "T".into(),
+                        bound: None,
+                        span: sp(1),
+                    }],
+                    fields: vec![Field {
+                        name: "val".into(),
+                        ty: te("T", 2),
+                        span: sp(2),
+                    }],
+                    span: sp(3),
+                }),
+                Item::Impl(ImplDecl {
+                    type_params: vec![TypeParam {
+                        name: "T".into(),
+                        bound: None,
+                        span: sp(4),
+                    }],
+                    trait_name: None,
+                    target: te_generic("Box", vec![te("T", 5)], 6),
+                    methods: vec![
+                        FnDecl {
+                            is_pub: false,
+                            name: "new".into(),
+                            type_params: vec![],
+                            params: vec![param("val", false, te("T", 7), 8)],
+                            ret_type: Some(te_generic("Box", vec![te("T", 9)], 10)),
+                            err_type: None,
+                            uses: vec![],
+                            requires: vec![],
+                            ensures: vec![],
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(e(
+                                        ExprKind::StructLit {
+                                            name: "Box".into(),
+                                            type_args: vec![],
+                                            fields: vec![("val".into(), ident("val", 11))],
+                                        },
+                                        12,
+                                    )),
+                                    span: sp(13),
+                                }],
+                                span: sp(14),
+                            },
+                            span: sp(15),
+                        },
+                        FnDecl {
+                            is_pub: false,
+                            name: "get".into(),
+                            type_params: vec![],
+                            params: vec![self_param(false, 16)],
+                            ret_type: Some(te("T", 17)),
+                            err_type: None,
+                            uses: vec![],
+                            requires: vec![],
+                            ensures: vec![],
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(field(ident("self", 18), "val", 19)),
+                                    span: sp(20),
+                                }],
+                                span: sp(21),
+                            },
+                            span: sp(22),
+                        },
+                    ],
+                    span: sp(23),
+                }),
+                Item::Enum(EnumDecl {
+                    is_pub: false,
+                    name: "MyOpt".into(),
+                    type_params: vec![TypeParam {
+                        name: "T".into(),
+                        bound: None,
+                        span: sp(24),
+                    }],
+                    variants: vec![
+                        Variant {
+                            name: "Some".into(),
+                            fields: vec![Field {
+                                name: "v".into(),
+                                ty: te("T", 25),
+                                span: sp(25),
+                            }],
+                            span: sp(26),
+                        },
+                        Variant {
+                            name: "None".into(),
+                            fields: vec![],
+                            span: sp(27),
+                        },
+                    ],
+                    span: sp(28),
+                }),
+                simple_fn(
+                    "generic_impl_and_enum",
+                    vec![],
+                    Some(te("Int", 29)),
+                    None,
+                    vec!["Net"],
+                    vec![
+                        Stmt::Let {
+                            name: "b".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("Box", 30), "new", 31),
+                                vec![e(ExprKind::Int(42), 32)],
+                                33,
+                            ),
+                            span: sp(34),
+                        },
+                        Stmt::Let {
+                            name: "v".into(),
+                            mutable: false,
+                            ty: Some(te("Int", 35)),
+                            value: call(field(ident("b", 36), "get", 37), vec![], 38),
+                            span: sp(39),
+                        },
+                        Stmt::Let {
+                            name: "mo".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("MyOpt", 40), "Some", 41),
+                                vec![ident("v", 42)],
+                                43,
+                            ),
+                            span: sp(44),
+                        },
+                        Stmt::Let {
+                            name: "out".into(),
+                            mutable: false,
+                            ty: Some(te("Int", 45)),
+                            value: e(
+                                ExprKind::Match {
+                                    scrutinee: Box::new(ident("mo", 46)),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                enum_name: Some("MyOpt".into()),
+                                                variant_name: "Some".into(),
+                                                bindings: vec![Pattern::Ident("x".into(), sp(47))],
+                                                span: sp(48),
+                                            },
+                                            body: ident("x", 49),
+                                            span: sp(50),
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                enum_name: Some("MyOpt".into()),
+                                                variant_name: "None".into(),
+                                                bindings: vec![],
+                                                span: sp(51),
+                                            },
+                                            body: e(ExprKind::Int(0), 52),
+                                            span: sp(53),
+                                        },
+                                    ],
+                                },
+                                54,
+                            ),
+                            span: sp(55),
+                        },
+                        // Valid spawn using Net inside scope
+                        Stmt::Expr(e(
+                            ExprKind::Scope {
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            name: "t".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            value: e(
+                                                ExprKind::Spawn {
+                                                    expr: Box::new(call(
+                                                        field(ident("Net", 56), "http_get", 57),
+                                                        vec![e(ExprKind::Str("https://a".into()), 58)],
+                                                        59,
+                                                    )),
+                                                },
+                                                60,
+                                            ),
+                                            span: sp(61),
+                                        },
+                                        Stmt::Let {
+                                            name: "_r".into(),
+                                            mutable: false,
+                                            ty: Some(te_generic("Result", vec![te("Str", 62), te("Str", 63)], 64)),
+                                            value: call(field(ident("t", 65), "join", 66), vec![], 67),
+                                            span: sp(68),
+                                        },
+                                    ],
+                                    span: sp(69),
+                                },
+                            },
+                            70,
+                        )),
+                        Stmt::Return {
+                            value: Some(ident("out", 71)),
+                            span: sp(72),
+                        },
+                    ],
+                    73,
+                ),
+                // Assigning Task to outer variable -> E0405, Json.decode missing type_arg -> E0204
+                simple_fn(
+                    "outer_assign_and_json_err",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "outer_t".into(),
+                            mutable: true,
+                            ty: Some(te_generic("Option", vec![te_generic("Task", vec![te("Int", 80)], 81)], 82)),
+                            value: field(ident("Option", 83), "None", 84),
+                            span: sp(85),
+                        },
+                        Stmt::Expr(e(
+                            ExprKind::Scope {
+                                body: Block {
+                                    stmts: vec![Stmt::Assign {
+                                        target: ident("outer_t", 86),
+                                        value: call(
+                                            ident("Some", 87),
+                                            vec![e(
+                                                ExprKind::Spawn {
+                                                    expr: Box::new(e(ExprKind::Int(1), 88)),
+                                                },
+                                                89,
+                                            )],
+                                            90,
+                                        ),
+                                        span: sp(91),
+                                    }],
+                                    span: sp(92),
+                                },
+                            },
+                            93,
+                        )),
+                        Stmt::Let {
+                            name: "_bad_decode".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("Json", 94), "decode", 95),
+                                vec![e(ExprKind::Str("{}".into()), 96)],
+                                97,
+                            ),
+                            span: sp(98),
+                        },
+                    ],
+                    99,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert!(has_code(&diags, "E0405"));
+        assert!(has_code(&diags, "E0204"));
+        assert_eq!(diags.items.len(), 2, "expected E0405 and E0204, got {:?}", diags.items);
+        assert_eq!(
+            checked.generic_calls.get(&Checker::span_key(sp(33))),
+            Some(&vec![Type::Int])
+        );
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(33))),
+            Some(&("Box".to_string(), "new".to_string()))
+        );
+        assert_eq!(
+            checked.method_targets.get(&Checker::span_key(sp(38))),
+            Some(&("Box".to_string(), "get".to_string()))
+        );
     }
 }

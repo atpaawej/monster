@@ -87,3 +87,33 @@ fn e2e_ctx_and_fmt_check() {
     let ctx = String::from_utf8_lossy(&ctx_out.stdout);
     assert!(ctx.contains("fn charge_account(user: UserId, balance: Cents, cost: Cents) -> Receipt ! BillingErr uses (Clock, Io)"));
 }
+
+#[test]
+fn e2e_v02_showcase_multifile() {
+    let run_out = Command::new(monster_bin())
+        .args(["run", "examples/v02_showcase/main.mon"])
+        .output()
+        .expect("run v02 showcase");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("Trait dispatch: auth-api:8080 [UP]"));
+    assert!(stdout.contains("After mut self: auth-api:8080 [DOWN]"));
+    assert!(stdout.contains("JSON decoded:   auth-api:8080 [DOWN]"));
+    assert!(stdout.contains("Map lookup auth-api=8080"));
+    assert!(stdout.contains("Parallel scope tasks: 6 + 6"));
+
+    let test_out = Command::new(monster_bin())
+        .args(["test", "examples/v02_showcase/main.mon"])
+        .output()
+        .expect("test v02 showcase");
+    assert!(
+        test_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("[PASS] v02 showcase end-to-end"));
+}

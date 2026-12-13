@@ -1,0 +1,66 @@
+import "models.mon"
+
+fn probe_service(url: Str) -> Int uses (Net) {
+    let res = Net.http_get(url)
+    match res {
+        Result.Ok(body) => body.len()
+        Result.Err(_) => -1
+    }
+}
+
+fn main() uses (Io, Net) {
+    let mut ep = Endpoint.make(ServiceName("auth-api"), Port(8080), true)
+    let boxed = Boxed[Endpoint] { item: ep }
+    Io.println(Str.concat("Trait dispatch: ", format_item(boxed.item)))
+
+    ep.mark_down()
+    Io.println(Str.concat("After mut self: ", ep.describe()))
+
+    // Typed JSON encode & decode with refinement validation
+    let raw_json = Json.encode(ep)
+    Io.println(Str.concat("JSON encoded:   ", raw_json))
+
+    let decoded = Json.decode[Endpoint](raw_json)
+    match decoded {
+        Result.Ok(d) => Io.println(Str.concat("JSON decoded:   ", d.describe()))
+        Result.Err(e) => Io.eprintln(Str.concat("JSON error: ", e))
+    }
+
+    // Map[K, V] and Set[T] with value semantics
+    let mut ports: Map[Str, Int] = Map.new()
+    ports.set("auth-api", 8080)
+    ports.set("billing", 9090)
+    let mut seen: Set[Str] = Set.new()
+    seen.insert("auth-api")
+    let auth_p = ports.get("auth-api") ?? 0
+    Io.println(Str.concat("Map lookup auth-api=", Int.to_str(auth_p)))
+    Io.println(Str.concat("Set has auth-api=", Bool.to_str(seen.has("auth-api"))))
+
+    // Structured concurrency (pthreads) with deterministic Net mock
+    with Net.mock("http://auth.local/health", "OK-200") {
+        scope {
+            let t1 = spawn probe_service("http://auth.local/health")
+            let t2 = spawn probe_service("http://auth.local/health")
+            let len1 = t1.join()
+            let len2 = t2.join()
+            Io.println(Str.concat("Parallel scope tasks: ", Str.concat(Int.to_str(len1), Str.concat(" + ", Int.to_str(len2)))))
+        }
+    }
+}
+
+test "v02 showcase end-to-end" {
+    let ep = Endpoint.make(ServiceName("edge"), Port(443), true)
+    let encoded = Json.encode(ep)
+    let decoded = Json.decode[Endpoint](encoded)
+    match decoded {
+        Result.Ok(d) => assert_eq(d.port.value, 443)
+        Result.Err(_) => assert(false)
+    }
+
+    let mut m: Map[Str, Int] = Map.new()
+    m.set("k", 42)
+    let m2 = m
+    m.set("k", 99)
+    assert_eq(m2.get("k") ?? 0, 42)
+    assert_eq(m.get("k") ?? 0, 99)
+}

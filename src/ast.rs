@@ -7,16 +7,27 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Import(ImportDecl),
     TypeAlias(TypeAliasDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     ErrorDecl(ErrorDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
     Fn(FnDecl),
     Test(TestDecl),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypeAliasDecl {
+    pub is_pub: bool,
     pub name: String,
     pub distinct: bool,
     pub base: TypeExpr,
@@ -48,8 +59,17 @@ pub enum RefineTarget {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<TypeParam>,
     pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bound: Option<String>,
     pub span: Span,
 }
 
@@ -62,13 +82,16 @@ pub struct Field {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<TypeParam>,
     pub variants: Vec<Variant>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorDecl {
+    pub is_pub: bool,
     pub name: String,
     pub variants: Vec<Variant>,
     pub span: Span,
@@ -82,8 +105,37 @@ pub struct Variant {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct FnDecl {
+pub struct TraitDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub err_type: Option<TypeExpr>,
+    pub uses: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub type_params: Vec<TypeParam>,
+    pub trait_name: Option<String>,
+    pub target: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,
     pub err_type: Option<TypeExpr>,
@@ -97,6 +149,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: String,
+    pub is_mut: bool,
     pub ty: TypeExpr,
     pub span: Span,
 }
@@ -202,6 +255,7 @@ pub enum ExprKind {
     List(Vec<Expr>),
     StructLit {
         name: String,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr)>,
     },
     Field {
@@ -214,6 +268,7 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
     Unary {
@@ -247,6 +302,12 @@ pub enum ExprKind {
     With {
         overrides: Vec<CapOverride>,
         body: Block,
+    },
+    Scope {
+        body: Block,
+    },
+    Spawn {
+        expr: Box<Expr>,
     },
     Block(Block),
 }

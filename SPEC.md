@@ -214,3 +214,32 @@ Tests run deterministically via `monster test <file.mon>`.
 - `Option[T]` / `Result[T, E]` / `T ! E` / `enum` -> tagged C structs (`struct { uint8_t tag; union { ... } payload; }`)
 - `List[T]` -> value-semantic dynamic array (`MnList_T`) cloned on copy when needed and freed on scope exit
 - Capabilities (`Io`, `Clock`, `Env`, `Rand`) -> `MnCtx*` context pointer passed implicitly to functions declaring `uses (...)`, allowing `with Cap.fixed(...)` overrides on the stack.
+
+---
+
+## 9. v0.2 Production Extensions
+
+### 9.1 Modules, Visibility & `monster.toml`
+- `pub` marks `fn`, `struct`, `enum`, `error`, `type`, or `trait` items as exported across module boundaries.
+- `import "rel/path.mon"` or `import "rel/path.mon" as alias` loads another `.mon` file relative to the importing file (detecting cyclic `E0501`, missing `E0502`, and private access `E0503`).
+- `monster.toml` supports `name`, `version`, and `entry` for multi-file projects (`monster check` / `monster build` / `monster run` without arguments uses `entry`).
+
+### 9.2 Value-Oriented OOP (`impl` + `trait`, Zero Inheritance)
+- `impl TypeName { fn method(self, ...) -> Ret { ... } }` adds methods with value semantics (`self` borrows; `mut self` mutates the receiver binding).
+- `trait TraitName { fn method(self, ...) -> Ret }` defines static-dispatch interfaces.
+- `impl TraitName for TypeName { ... }` verifies all trait methods match signatures.
+
+### 9.3 Generics, `Map[K, V]`, `Set[T]`, `Int32`, `Byte`
+- Generic structs and functions use `[T]` or `[T: TraitBound]` (monomorphized cleanly to C11).
+- `Map[K, V]`: `Map.new()`, `.set(k, v)`, `.get(k) -> Option[V]`, `.has(k) -> Bool`, `.remove(k) -> Bool`, `.len() -> Int`, `.keys() -> List[K]`.
+- `Set[T]`: `Set.new()`, `.insert(v) -> Bool`, `.has(v) -> Bool`, `.remove(v) -> Bool`, `.len() -> Int`.
+- `Int32` (`int32_t`, `Int32(lit)`, `Int32.from_int(x)`, `Int32.to_int(x)`, `Int32.to_str(x)`, `Int32.parse(s)`) and `Byte` (`uint8_t`, `Byte(0..=255)`, `Byte.from_int(x)`, `Byte.to_int(x)`).
+
+### 9.4 Typed `Json`, `Net`, and Structured Concurrency (`scope` / `spawn`)
+- `Json.encode(val) -> Str` and `Json.decode[T](raw: Str) -> Result[T, Str]` validate schema & `distinct` refinements at boundaries.
+- `Net.http_get(url: Str) -> Result[Str, Str]` and `Net.http_post(url: Str, body: Str) -> Result[Str, Str]` require `uses (Net)`, with deterministic `with Net.mock(url, resp)` overrides.
+- `scope { let t = spawn expr; let val = t.join(); ... }` spawns OS threads (`pthread`) and guarantees no `Task[T]` escapes `scope` (`E0404`, `E0405`).
+
+### 9.5 Deterministic Memory Cleanup & LSP
+- Reference-counted `MnStr` and deterministic scope-exit drops for `Str`, `List`, `Map`, `Set`, and composite structs keep memory usage flat in long-running loops without GC.
+- `monster lsp` runs a JSON-RPC Language Server over stdin/stdout providing live diagnostics (`textDocument/publishDiagnostics`), hover types/contracts (`textDocument/hover`), and formatting (`textDocument/formatting`).

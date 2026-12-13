@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use monster::ast::{Item, Program, Refinement, RefineTarget, BinOp};
+use monster::ast::{BinOp, Item, Program, RefineTarget, Refinement, TypeParam};
 use monster::checker;
 use monster::codegen;
 use monster::diag::DiagnosticBag;
 use monster::fmt;
-use monster::lexer;
-use monster::parser;
+use monster::lsp;
+use monster::module;
 use monster::types::CheckedProgram;
 
 fn main() {
@@ -26,6 +26,7 @@ fn main() {
         "test" => cmd_test(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "ctx" => cmd_ctx(&args[1..]),
+        "lsp" => cmd_lsp(&args[1..]),
         other => {
             eprintln!("unknown command `{}`\n", other);
             print_help();
@@ -37,16 +38,30 @@ fn main() {
 
 fn print_help() {
     println!(
-        "monster v0.1.0 — AI-agent-native compiled language
+        "monster v0.2.0 — AI-agent-native compiled language
 
 USAGE:
-  monster check <file.mon> [--json]     Type, refinement, and effect check
-  monster build <file.mon> [-o <bin>]   Compile to native binary via C11 + gcc
-  monster run   <file.mon>              Compile and run main()
-  monster test  <file.mon>              Compile and run all inline test blocks
+  monster check [file.mon] [--json]     Type, refinement, trait, and effect check
+  monster build [file.mon] [-o <bin>]   Compile to native binary via C11 + gcc (-O3)
+  monster run   [file.mon] [-- args...] Compile and run main()
+  monster test  [file.mon]              Compile and run all inline test blocks
   monster fmt   <file.mon> [--check]    Format to canonical Monster style
-  monster ctx   <file.mon>              Print compact API & contract summary for AI agents"
+  monster ctx   [file.mon]              Print compact API & contract summary for AI agents
+  monster lsp                           Start Language Server Protocol (stdio JSON-RPC)"
     );
+}
+
+fn resolve_entry_arg(maybe_file: Option<&str>) -> Result<String, i32> {
+    if let Some(f) = maybe_file {
+        return Ok(f.to_string());
+    }
+    match module::load_manifest(Path::new(".")) {
+        Ok(m) => Ok(m.entry),
+        Err(e) => {
+            eprintln!("error: no file provided and failed to load monster.toml: {}", e);
+            Err(2)
+        }
+    }
 }
 
 fn read_source(file: &str) -> Result<String, i32> {
@@ -56,19 +71,28 @@ fn read_source(file: &str) -> Result<String, i32> {
     })
 }
 
-fn analyze(src: &str) -> (Program, Option<CheckedProgram>, DiagnosticBag) {
-    let (tokens, mut diags) = lexer::tokenize(src);
-    if diags.has_errors() {
-        return (Program { items: Vec::new() }, None, diags);
-    }
-    let (program, parse_diags) = parser::parse(&tokens);
-    diags.extend(parse_diags);
+fn analyze_file(file: &str) -> (Program, Option<CheckedProgram>, DiagnosticBag) {
+    let (program, mut diags) = module::load_program(Path::new(file));
     if diags.has_errors() {
         return (program, None, diags);
     }
     let (checked, check_diags) = checker::check(&program);
     diags.extend(check_diags);
     (program, Some(checked), diags)
+}
+
+fn cmd_lsp(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster lsp");
+        return 2;
+    }
+    match lsp::run_stdio() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("lsp error: {}", e);
+            1
+        }
+    }
 }
 
 fn cmd_check(args: &[String]) -> i32 {
@@ -84,29 +108,26 @@ fn cmd_check(args: &[String]) -> i32 {
             return 2;
         }
     }
-    let Some(file) = file else {
-        eprintln!("usage: monster check <file.mon> [--json]");
+    let Ok(entry) = resolve_entry_arg(file) else {
         return 2;
     };
-    let Ok(src) = read_source(file) else {
-        return 1;
-    };
+    let src = fs::read_to_string(&entry).unwrap_or_default();
 
-    let (_prog, _checked, diags) = analyze(&src);
+    let (_prog, _checked, diags) = analyze_file(&entry);
     if json {
-        print!("{}", diags.to_json(file));
+        print!("{}", diags.to_json(&entry));
     } else if diags.has_errors() {
-        eprint!("{}", diags.to_human(file, &src));
+        eprint!("{}", diags.to_human(&entry, &src));
     } else {
-        println!("ok: {}", file);
+        println!("ok: {}", entry);
     }
 
     if diags.has_errors() { 1 } else { 0 }
 }
 
 fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), i32> {
-    let src = read_source(file)?;
-    let (_prog, checked, diags) = analyze(&src);
+    let src = fs::read_to_string(file).unwrap_or_default();
+    let (_prog, checked, diags) = analyze_file(file);
     if diags.has_errors() {
         eprint!("{}", diags.to_human(file, &src));
         return Err(1);
@@ -132,7 +153,8 @@ fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), 
 
     let status = Command::new("gcc")
         .arg("-std=c11")
-        .arg("-O2")
+        .arg("-O3")
+        .arg("-pthread")
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Wno-unused-parameter")
@@ -178,19 +200,18 @@ fn cmd_build(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    let Some(file) = file else {
-        eprintln!("usage: monster build <file.mon> [-o <bin>]");
+    let Ok(entry) = resolve_entry_arg(file) else {
         return 2;
     };
 
-    let default_out = Path::new(file)
+    let default_out = Path::new(&entry)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("a.out")
         .to_string();
     let out_path = PathBuf::from(out.unwrap_or(&default_out));
 
-    match compile_to_native(file, &out_path, false) {
+    match compile_to_native(&entry, &out_path, false) {
         Ok(()) => {
             println!("built: {}", out_path.display());
             0
@@ -226,8 +247,17 @@ fn run_temp_binary(file: &str, test_mode: bool, extra_args: &[String]) -> i32 {
 
 fn cmd_run(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("usage: monster run <file.mon> [-- args...]");
-        return 2;
+        let Ok(entry) = resolve_entry_arg(None) else {
+            eprintln!("usage: monster run <file.mon> [-- args...]");
+            return 2;
+        };
+        return run_temp_binary(&entry, false, &[]);
+    }
+    if args[0] == "--" {
+        let Ok(entry) = resolve_entry_arg(None) else {
+            return 2;
+        };
+        return run_temp_binary(&entry, false, &args[1..]);
     }
     let extra = if args.len() > 1 && args[1] == "--" {
         &args[2..]
@@ -238,11 +268,14 @@ fn cmd_run(args: &[String]) -> i32 {
 }
 
 fn cmd_test(args: &[String]) -> i32 {
-    if args.len() != 1 {
-        eprintln!("usage: monster test <file.mon>");
+    if args.len() > 1 {
+        eprintln!("usage: monster test [file.mon]");
         return 2;
     }
-    run_temp_binary(&args[0], true, &[])
+    let Ok(entry) = resolve_entry_arg(args.first().map(|s| s.as_str())) else {
+        return 2;
+    };
+    run_temp_binary(&entry, true, &[])
 }
 
 fn cmd_fmt(args: &[String]) -> i32 {
@@ -293,24 +326,33 @@ fn cmd_fmt(args: &[String]) -> i32 {
 }
 
 fn cmd_ctx(args: &[String]) -> i32 {
-    if args.len() != 1 {
-        eprintln!("usage: monster ctx <file.mon>");
+    if args.len() > 1 {
+        eprintln!("usage: monster ctx [file.mon]");
         return 2;
     }
-    let file = &args[0];
-    let Ok(src) = read_source(file) else {
-        return 1;
+    let Ok(entry) = resolve_entry_arg(args.first().map(|s| s.as_str())) else {
+        return 2;
     };
-    let (program, _checked, diags) = analyze(&src);
+    let src = fs::read_to_string(&entry).unwrap_or_default();
+    let (program, _checked, diags) = analyze_file(&entry);
     if diags.has_errors() {
-        eprint!("{}", diags.to_human(file, &src));
+        eprint!("{}", diags.to_human(&entry, &src));
         return 1;
     }
 
-    println!("# monster-ctx: {}", file);
+    println!("# monster-ctx: {}", entry);
     for item in &program.items {
         match item {
+            Item::Import(imp) => {
+                let alias = imp
+                    .alias
+                    .as_ref()
+                    .map(|a| format!(" as {}", a))
+                    .unwrap_or_default();
+                println!("import \"{}\"{}", imp.path, alias);
+            }
             Item::TypeAlias(t) => {
+                let p = if t.is_pub { "pub " } else { "" };
                 let d = if t.distinct { "distinct " } else { "" };
                 let r = match &t.refinement {
                     Some(Refinement::Range { min, max, inclusive, .. }) => {
@@ -335,17 +377,21 @@ fn cmd_ctx(args: &[String]) -> i32 {
                     }
                     None => String::new(),
                 };
-                println!("type {} = {}{}{}", t.name, d, fmt_type_expr(&t.base), r);
+                println!("{}type {} = {}{}{}", p, t.name, d, fmt_type_expr(&t.base), r);
             }
             Item::Struct(s) => {
+                let p = if s.is_pub { "pub " } else { "" };
+                let tp = fmt_type_params(&s.type_params);
                 let fields: Vec<String> = s
                     .fields
                     .iter()
                     .map(|f| format!("{}: {}", f.name, fmt_type_expr(&f.ty)))
                     .collect();
-                println!("struct {} {{ {} }}", s.name, fields.join(", "));
+                println!("{}struct {}{} {{ {} }}", p, s.name, tp, fields.join(", "));
             }
             Item::Enum(e) => {
+                let p = if e.is_pub { "pub " } else { "" };
+                let tp = fmt_type_params(&e.type_params);
                 let vars: Vec<String> = e
                     .variants
                     .iter()
@@ -362,9 +408,10 @@ fn cmd_ctx(args: &[String]) -> i32 {
                         }
                     })
                     .collect();
-                println!("enum {} {{ {} }}", e.name, vars.join(" | "));
+                println!("{}enum {}{} {{ {} }}", p, e.name, tp, vars.join(" | "));
             }
             Item::ErrorDecl(e) => {
+                let p = if e.is_pub { "pub " } else { "" };
                 let vars: Vec<String> = e
                     .variants
                     .iter()
@@ -381,30 +428,44 @@ fn cmd_ctx(args: &[String]) -> i32 {
                         }
                     })
                     .collect();
-                println!("error {} {{ {} }}", e.name, vars.join(" | "));
+                println!("{}error {} {{ {} }}", p, e.name, vars.join(" | "));
+            }
+            Item::Trait(tr) => {
+                let p = if tr.is_pub { "pub " } else { "" };
+                let ms: Vec<String> = tr
+                    .methods
+                    .iter()
+                    .map(|m| fmt_sig(&m.name, &[], &m.params, m.ret_type.as_ref(), m.err_type.as_ref(), &m.uses))
+                    .collect();
+                println!("{}trait {} {{ {} }}", p, tr.name, ms.join("; "));
+            }
+            Item::Impl(im) => {
+                let tp = fmt_type_params(&im.type_params);
+                let hdr = match &im.trait_name {
+                    Some(t) => format!("impl{} {} for {}", tp, t, fmt_type_expr(&im.target)),
+                    None => format!("impl{} {}", tp, fmt_type_expr(&im.target)),
+                };
+                let ms: Vec<String> = im
+                    .methods
+                    .iter()
+                    .map(|m| fmt_sig(&m.name, &m.type_params, &m.params, m.ret_type.as_ref(), m.err_type.as_ref(), &m.uses))
+                    .collect();
+                println!("{} {{ {} }}", hdr, ms.join("; "));
             }
             Item::Fn(f) => {
-                let params: Vec<String> = f
-                    .params
-                    .iter()
-                    .map(|p| format!("{}: {}", p.name, fmt_type_expr(&p.ty)))
-                    .collect();
-                let ret = f
-                    .ret_type
-                    .as_ref()
-                    .map(fmt_type_expr)
-                    .unwrap_or_else(|| "Unit".into());
-                let err = f
-                    .err_type
-                    .as_ref()
-                    .map(|e| format!(" ! {}", fmt_type_expr(e)))
-                    .unwrap_or_default();
-                let uses = if f.uses.is_empty() {
-                    String::new()
-                } else {
-                    format!(" uses ({})", f.uses.join(", "))
-                };
-                println!("fn {}({}) -> {}{}{}", f.name, params.join(", "), ret, err, uses);
+                let p = if f.is_pub { "pub " } else { "" };
+                println!(
+                    "{}{}",
+                    p,
+                    fmt_sig(
+                        &f.name,
+                        &f.type_params,
+                        &f.params,
+                        f.ret_type.as_ref(),
+                        f.err_type.as_ref(),
+                        &f.uses
+                    )
+                );
             }
             Item::Test(t) => {
                 println!("test \"{}\"", t.name);
@@ -412,6 +473,53 @@ fn cmd_ctx(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn fmt_type_params(tps: &[TypeParam]) -> String {
+    if tps.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = tps
+        .iter()
+        .map(|tp| match &tp.bound {
+            Some(b) => format!("{}: {}", tp.name, b),
+            None => tp.name.clone(),
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn fmt_sig(
+    name: &str,
+    tps: &[TypeParam],
+    params: &[monster::ast::Param],
+    ret_type: Option<&monster::ast::TypeExpr>,
+    err_type: Option<&monster::ast::TypeExpr>,
+    uses: &[String],
+) -> String {
+    let ps: Vec<String> = params
+        .iter()
+        .map(|p| {
+            if p.name == "self" {
+                if p.is_mut { "mut self".into() } else { "self".into() }
+            } else {
+                let m = if p.is_mut { "mut " } else { "" };
+                format!("{}{}: {}", m, p.name, fmt_type_expr(&p.ty))
+            }
+        })
+        .collect();
+    let ret = ret_type
+        .map(fmt_type_expr)
+        .unwrap_or_else(|| "Unit".into());
+    let err = err_type
+        .map(|e| format!(" ! {}", fmt_type_expr(e)))
+        .unwrap_or_default();
+    let u = if uses.is_empty() {
+        String::new()
+    } else {
+        format!(" uses ({})", uses.join(", "))
+    };
+    format!("fn {}{}({}) -> {}{}{}", name, fmt_type_params(tps), ps.join(", "), ret, err, u)
 }
 
 fn fmt_type_expr(ty: &monster::ast::TypeExpr) -> String {
