@@ -1,0 +1,90 @@
+type UserId = distinct Str where len > 0
+
+type Cents = distinct Int where it >= 0
+
+type Percent = distinct Int where 0..=100
+
+error BillingErr {
+    InsufficientFunds(needed: Int)
+    BadAmount(msg: Str)
+}
+
+struct Receipt {
+    user: UserId
+    charged: Int
+    at_ms: Int
+}
+
+fn discount_cents(price: Cents, pct: Percent) -> Int {
+    let raw = price.value * pct.value / 100
+    return price.value - raw
+}
+
+fn charge_account(user: UserId, balance: Cents, cost: Cents) -> Receipt ! BillingErr uses (Clock, Io)
+    requires cost.value >= 0
+{
+    if balance.value < cost.value {
+        let shortfall = cost.value - balance.value
+        fail BillingErr.InsufficientFunds(shortfall)
+    }
+    let ts = Clock.now_ms()
+    Io.println(Str.concat("Charged user: ", user.value))
+    return Receipt { user: user, charged: cost.value, at_ms: ts }
+}
+
+fn main() uses (Io, Env) {
+    let uid = UserId("usr_42")
+    let bal = Cents(5000)
+    let raw_cost = discount_cents(Cents(2000), Percent(25))
+    let cost = Cents.parse(raw_cost) catch err {
+        Io.eprintln(err)
+        return
+    }
+    let mode = Env.get("MONSTER_ENV") ?? "prod"
+    with Clock.fixed(1700000000000) {
+        let receipt = charge_account(uid, bal, cost) catch b_err {
+            match b_err {
+                BillingErr.InsufficientFunds(needed) => {
+                    Io.eprintln(Str.concat("Missing cents: ", Int.to_str(needed)))
+                }
+                BillingErr.BadAmount(msg) => {
+                    Io.eprintln(msg)
+                }
+            }
+            return
+        }
+        Io.println(Str.concat("Receipt at ", Int.to_str(receipt.at_ms)))
+        Io.println(Str.concat("Env: ", mode))
+    }
+}
+
+test "deterministic billing with mocked capabilities" {
+    let uid = UserId("usr_test")
+    let bal = Cents(2000)
+    let final_price = discount_cents(Cents(1000), Percent(10))
+    assert_eq(final_price, 900)
+    let cost = Cents.parse(final_price) catch _err {
+        assert(false)
+        return
+    }
+    with Clock.fixed(123456789), Env.mock("MONSTER_ENV", "staging") {
+        let env_val = Env.get("MONSTER_ENV") ?? "missing"
+        assert_eq(env_val, "staging")
+        let receipt = charge_account(uid, bal, cost) catch _e {
+            assert(false)
+            return
+        }
+        assert_eq(receipt.charged, 900)
+        assert_eq(receipt.at_ms, 123456789)
+    }
+}
+
+test "list value semantics prevent accidental aliasing" {
+    let mut a = [1, 2, 3]
+    let b = a
+    a.push(4)
+    assert_eq(a.len(), 4)
+    assert_eq(b.len(), 3)
+    let item = b[2] ?? -1
+    assert_eq(item, 3)
+}

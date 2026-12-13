@@ -1,0 +1,15 @@
+type UserName = distinct Str where len > 0
+
+fn greet(name: UserName) -> Str {
+    return Str.concat("Hello from Monster, ", name.value)
+}
+
+fn main() uses (Io) {
+    let who = UserName("World")
+    Io.println(greet(who))
+}
+
+test "greet pure function" {
+    let who = UserName("Agent")
+    assert_eq(greet(who), "Hello from Monster, Agent")
+}

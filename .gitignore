@@ -1,0 +1,6 @@
+/target
+*.out
+*.exe
+*.c.tmp
+*.bin
+.DS_Store

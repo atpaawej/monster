@@ -1,0 +1,13 @@
+[package]
+name = "monster"
+version = "0.1.0"
+edition = "2021"
+description = "Monster programming language compiler (v0.1)"
+
+[lib]
+name = "monster"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monster"
+path = "src/main.rs"

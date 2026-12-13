@@ -1,0 +1,32 @@
+// Intentional anti-pattern showcase: run `monster check --json examples/agent_guardrails.mon`
+type UserId = distinct Str where len > 0
+type OrderId = distinct Str where len > 0
+type Port = distinct Int where 1..65535
+
+enum State {
+    Open
+    Closed
+}
+
+// E0401: pure function sneaking Io capability
+fn pure_logic(x: Int) -> Int {
+    Io.println("sneaky side effect")
+    return x
+}
+
+// E0205: non-exhaustive match + E0303: unchecked division by runtime Int
+fn risky(s: State, divisor: Int) -> Int {
+    match s {
+        State.Open => 100 / divisor
+    }
+}
+
+// E0204: mixing up UserId and OrderId + E0302: runtime Port construction + E0201: shadowing
+fn mixup(oid: OrderId, raw_port: Int) -> Int uses (Io) {
+    let p = Port(raw_port)
+    let id: UserId = oid
+    let x = 1
+    let x = 2
+    Io.println(id.value)
+    return p.value + x
+}

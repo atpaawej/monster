@@ -1,0 +1,89 @@
+use std::process::Command;
+
+fn monster_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_monster")
+}
+
+#[test]
+fn e2e_run_and_test_hello() {
+    let run_out = Command::new(monster_bin())
+        .args(["run", "examples/hello.mon"])
+        .output()
+        .expect("run monster");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "Hello from Monster, World"
+    );
+
+    let test_out = Command::new(monster_bin())
+        .args(["test", "examples/hello.mon"])
+        .output()
+        .expect("test monster");
+    assert!(test_out.status.success());
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("[PASS] greet pure function"));
+}
+
+#[test]
+fn e2e_run_and_test_billing() {
+    let run_out = Command::new(monster_bin())
+        .args(["run", "examples/billing.mon"])
+        .output()
+        .expect("run billing");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("Charged user: usr_42"));
+    assert!(stdout.contains("Receipt at 1700000000000"));
+
+    let test_out = Command::new(monster_bin())
+        .args(["test", "examples/billing.mon"])
+        .output()
+        .expect("test billing");
+    assert!(
+        test_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    let t_stdout = String::from_utf8_lossy(&test_out.stdout);
+    assert!(t_stdout.contains("[PASS] deterministic billing with mocked capabilities"));
+    assert!(t_stdout.contains("[PASS] list value semantics prevent accidental aliasing"));
+}
+
+#[test]
+fn e2e_agent_guardrails_json_diagnostics() {
+    let out = Command::new(monster_bin())
+        .args(["check", "--json", "examples/agent_guardrails.mon"])
+        .output()
+        .expect("check agent_guardrails");
+    assert!(!out.status.success());
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.contains("\"ok\": false"));
+    for code in ["E0401", "E0303", "E0205", "E0302", "E0204", "E0201"] {
+        assert!(json.contains(code), "missing {} in json:\n{}", code, json);
+    }
+}
+
+#[test]
+fn e2e_ctx_and_fmt_check() {
+    let fmt_out = Command::new(monster_bin())
+        .args(["fmt", "--check", "examples/billing.mon"])
+        .output()
+        .expect("fmt --check");
+    assert!(fmt_out.status.success());
+
+    let ctx_out = Command::new(monster_bin())
+        .args(["ctx", "examples/billing.mon"])
+        .output()
+        .expect("ctx");
+    assert!(ctx_out.status.success());
+    let ctx = String::from_utf8_lossy(&ctx_out.stdout);
+    assert!(ctx.contains("fn charge_account(user: UserId, balance: Cents, cost: Cents) -> Receipt ! BillingErr uses (Clock, Io)"));
+}
