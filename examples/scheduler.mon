@@ -1,0 +1,116 @@
+type JobId = distinct Str where len > 0
+
+type Attempt = distinct Int where 1..=5
+
+type Divisor = distinct Int where it >= 2
+
+enum JobOutcome {
+    Succeeded(attempts: Int, latency_ms: Int)
+    Failed(reason: Str)
+}
+
+error DispatchErr {
+    TransientTimeout(job: JobId)
+    PermanentFailure(job: JobId, msg: Str)
+}
+
+struct Task {
+    id: JobId
+    max_attempts: Attempt
+    flakiness_pct: Int
+}
+
+fn is_prime(n: Int) -> Bool {
+    if n < 2 {
+        return false
+    }
+    let mut d = 2
+    while d * d <= n {
+        let div_val = Divisor.parse(d) catch _e {
+            return false
+        }
+        if n % div_val == 0 {
+            return false
+        }
+        d = d + 1
+    }
+    return true
+}
+
+fn count_primes(limit: Int) -> Int {
+    let mut count = 0
+    for n in 2..=limit {
+        if is_prime(n) {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+fn try_execute(task: Task, attempt_num: Int) -> Int ! DispatchErr uses (Rand) {
+    let roll = Rand.int(1, 100)
+    if roll <= task.flakiness_pct {
+        if attempt_num >= 5 {
+            fail DispatchErr.PermanentFailure(task.id, "exceeded stability threshold")
+        }
+        fail DispatchErr.TransientTimeout(task.id)
+    }
+    let simulated_ms = 12 + attempt_num * 8
+    return simulated_ms
+}
+
+fn run_with_retries(task: Task) -> JobOutcome uses (Io, Rand) {
+    let mut attempt = 1
+    while attempt <= task.max_attempts.value {
+        let res = try_execute(task, attempt) catch err {
+            match err {
+                DispatchErr.TransientTimeout(jid) => {
+                    Io.println(Str.concat("  [retry] transient timeout on ", jid.value))
+                }
+                DispatchErr.PermanentFailure(jid, msg) => {
+                    return JobOutcome.Failed(Str.concat(jid.value, Str.concat(": ", msg)))
+                }
+            }
+            attempt = attempt + 1
+            continue
+        }
+        return JobOutcome.Succeeded(attempt, res)
+    }
+    return JobOutcome.Failed("max retries exhausted")
+}
+
+fn main() uses (Io, Clock, Rand) {
+    Io.println("=== Monster Native Task Dispatcher + CPU Benchmark ===")
+    let tasks = [Task {
+        id: JobId("ingest_docs")
+        max_attempts: Attempt(4)
+        flakiness_pct: 55
+    }, Task {
+        id: JobId("embed_vectors")
+        max_attempts: Attempt(5)
+        flakiness_pct: 30
+    }, Task {
+        id: JobId("sync_billing")
+        max_attempts: Attempt(3)
+        flakiness_pct: 80
+    }]
+    with Rand.seeded(42) {
+        for t in tasks {
+            Io.println(Str.concat("Dispatching: ", t.id.value))
+            let outcome = run_with_retries(t)
+            match outcome {
+                JobOutcome.Succeeded(tries, ms) => {
+                    let msg = Str.concat("  -> OK in ", Str.concat(Int.to_str(tries), Str.concat(" attempt(s), ", Str.concat(Int.to_str(ms), "ms"))))
+                    Io.println(msg)
+                }
+                JobOutcome.Failed(reason) => {
+                    Io.println(Str.concat("  -> FAILED: ", reason))
+                }
+            }
+        }
+    }
+    let t0 = Clock.now_ms()
+    let primes = count_primes(100000)
+    let elapsed = Clock.now_ms() - t0
+    Io.println(Str.concat("Primes <= 100,000: ", Str.concat(Int.to_str(primes), Str.concat(" (computed natively in ", Str.concat(Int.to_str(elapsed), " ms)")))))
+}
