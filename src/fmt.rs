@@ -61,6 +61,7 @@ fn fmt_item(item: &Item, out: &mut String) {
         Item::Trait(t) => fmt_trait(t, out),
         Item::Impl(imp) => fmt_impl(imp, out),
         Item::Fn(f) => fmt_fn_with_indent(f, 0, out),
+        Item::ExternFn(ef) => fmt_extern_fn(ef, out),
         Item::Test(t) => fmt_test(t, out),
     }
 }
@@ -355,6 +356,26 @@ fn fmt_fn_with_indent(f: &FnDecl, indent: usize, out: &mut String) {
     fmt_block(&f.body, indent, out);
 }
 
+fn fmt_extern_fn(ef: &ExternFnDecl, out: &mut String) {
+    if ef.is_pub {
+        out.push_str("pub ");
+    }
+    out.push_str("extern ");
+    if let Some(c_name) = &ef.c_name {
+        fmt_string_lit(c_name, out);
+        out.push(' ');
+    }
+    out.push_str("fn ");
+    out.push_str(&ef.name);
+    out.push('(');
+    fmt_params(&ef.params, out);
+    out.push(')');
+    if let Some(ret) = &ef.ret_type {
+        out.push_str(" -> ");
+        fmt_type_expr(ret, out);
+    }
+}
+
 fn fmt_test(t: &TestDecl, out: &mut String) {
     out.push_str("test ");
     fmt_string_lit(&t.name, out);
@@ -368,6 +389,17 @@ fn fmt_type_expr(ty: &TypeExpr, out: &mut String) {
         TypeExpr::Named { name, args, .. } => {
             out.push_str(name);
             fmt_type_args(args, out);
+        }
+        TypeExpr::Fn { params, ret, .. } => {
+            out.push_str("fn(");
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_type_expr(p, out);
+            }
+            out.push_str(") -> ");
+            fmt_type_expr(ret, out);
         }
     }
 }
@@ -470,6 +502,7 @@ fn expr_prec(kind: &ExprKind) -> u8 {
         | ExprKind::Spawn { .. }
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
+        | ExprKind::Closure { .. }
         | ExprKind::Block(_) => PREC_LOWEST,
         ExprKind::Catch { .. } => PREC_CATCH,
         ExprKind::NullCoalesce { .. } => PREC_COALESCE,
@@ -740,6 +773,38 @@ fn fmt_expr_inner(
             out.push_str("spawn ");
             fmt_expr(expr, PREC_LOWEST, indent, no_struct_lit, out);
         }
+        ExprKind::Closure {
+            params,
+            ret_type,
+            body,
+        } => {
+            if params.is_empty() {
+                out.push_str("||");
+            } else {
+                out.push('|');
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&p.name);
+                    if let Some(ty) = &p.ty {
+                        out.push_str(": ");
+                        fmt_type_expr(ty, out);
+                    }
+                }
+                out.push('|');
+            }
+            if let Some(ret) = ret_type {
+                out.push_str(" -> ");
+                fmt_type_expr(ret, out);
+            }
+            out.push(' ');
+            if let ExprKind::Block(blk) = &body.kind {
+                fmt_block(blk, indent, out);
+            } else {
+                fmt_expr(body, PREC_LOWEST, indent, no_struct_lit, out);
+            }
+        }
         ExprKind::Block(blk) => {
             fmt_block(blk, indent, out);
         }
@@ -959,5 +1024,46 @@ return r+x
         assert!(formatted.contains("    let r = scope {"));
         assert!(formatted.contains("        let t = spawn identity[Int](1)"));
         assert!(formatted.contains("        let v = (spawn identity[Int](2)).join()"));
+    }
+
+    #[test]
+    fn fmt_v03_extern_fn_types_and_closures() {
+        let input = r#"extern fn c_rand()->Int32
+pub extern "c_abs" fn abs_val(x:Int)->Int
+extern fn log_msg(s:Str)
+fn run(cb:fn(Int,Str)->Bool,notify:fn(Str),xs:List[Int])->fn()->Int{
+let a=||42
+let b=|x|x*2
+let c=|x:Int,y:Int|->Int{return x+y}
+let d=|x|{
+let y=x+1
+y
+}
+let e=(|x|x+1)(5)
+let m=xs.map(|x|x+1).filter(|x|x>1)
+let zb=||->Int{return 42}
+let ho=|g:fn(Int)->Int|->fn(Int)->Int{return g}
+return a
+}
+"#;
+        let formatted = format_source(input).expect("v0.3 format_source should succeed");
+        let reformatted = format_source(&formatted).expect("v0.3 reformat should succeed");
+        assert_eq!(formatted, reformatted, "v0.3 formatting must be idempotent");
+        assert!(formatted.contains("extern fn c_rand() -> Int32"));
+        assert!(formatted.contains("pub extern \"c_abs\" fn abs_val(x: Int) -> Int"));
+        assert!(formatted.contains("extern fn log_msg(s: Str)"));
+        assert!(formatted.contains(
+            "fn run(cb: fn(Int, Str) -> Bool, notify: fn(Str) -> Unit, xs: List[Int]) -> fn() -> Int {"
+        ));
+        assert!(formatted.contains("    let a = || 42"));
+        assert!(formatted.contains("    let b = |x| x * 2"));
+        assert!(formatted.contains("    let c = |x: Int, y: Int| -> Int {\n        return x + y\n    }"));
+        assert!(formatted.contains("    let d = |x| {\n        let y = x + 1\n        y\n    }"));
+        assert!(formatted.contains("    let e = (|x| x + 1)(5)"));
+        assert!(formatted.contains("    let m = xs.map(|x| x + 1).filter(|x| x > 1)"));
+        assert!(formatted.contains("    let zb = || -> Int {\n        return 42\n    }"));
+        assert!(formatted.contains(
+            "    let ho = |g: fn(Int) -> Int| -> fn(Int) -> Int {\n        return g\n    }"
+        ));
     }
 }

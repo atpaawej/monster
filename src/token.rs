@@ -48,6 +48,7 @@ pub enum TokenKind {
     SelfKw,
     Scope,
     Spawn,
+    Extern,
 
     // Delimiters & Punctuation
     LParen,

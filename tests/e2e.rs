@@ -117,3 +117,39 @@ fn e2e_v02_showcase_multifile() {
     );
     assert!(String::from_utf8_lossy(&test_out.stdout).contains("[PASS] v02 showcase end-to-end"));
 }
+
+#[test]
+fn e2e_v03_closures_sqlite_http_and_cli_tooling() {
+    let run_out = Command::new(monster_bin())
+        .args(["run", "examples/v03_web_sqlite.mon"])
+        .output()
+        .expect("run v03_web_sqlite");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("Closures map/filter: [20,40,60]"));
+    assert!(stdout.contains("SQLite pending tasks: [\"Ship installer\"]"));
+    assert!(stdout.contains("HTTP GET /health -> {\"status\":\"ok\"}"));
+    assert!(stdout.contains("HTTP GET /tasks  -> [\"Ship installer\"]"));
+
+    let test_out = Command::new(monster_bin())
+        .args(["test", "examples/v03_web_sqlite.mon"])
+        .output()
+        .expect("test v03_web_sqlite");
+    assert!(
+        test_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("[PASS] v03 closures sqlite and http"));
+
+    let doc_out = Command::new(monster_bin())
+        .arg("doctor")
+        .output()
+        .expect("monster doctor");
+    assert!(doc_out.status.success());
+    assert!(String::from_utf8_lossy(&doc_out.stdout).contains("Summary: ready to compile and run Monster programs."));
+}

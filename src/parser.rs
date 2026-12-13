@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Trait
                     | TokenKind::Impl
                     | TokenKind::Fn
+                    | TokenKind::Extern
                     | TokenKind::Struct
                     | TokenKind::Enum
                     | TokenKind::Error
@@ -193,6 +194,7 @@ impl<'a> Parser<'a> {
             TokenKind::Error => Ok(Item::ErrorDecl(self.parse_error_decl(pub_span)?)),
             TokenKind::Trait => Ok(Item::Trait(self.parse_trait(pub_span)?)),
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn(pub_span)?)),
+            TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn(pub_span)?)),
             TokenKind::Import if pub_span.is_none() => Ok(Item::Import(self.parse_import()?)),
             TokenKind::Impl if pub_span.is_none() => Ok(Item::Impl(self.parse_impl()?)),
             TokenKind::Test if pub_span.is_none() => Ok(Item::Test(self.parse_test()?)),
@@ -201,13 +203,13 @@ impl<'a> Parser<'a> {
                     self.error_here(
                         "E0100",
                         "expected-item",
-                        "expected `fn`, `struct`, `enum`, `error`, `trait`, or `type` after `pub`",
+                        "expected `fn`, `extern`, `struct`, `enum`, `error`, `trait`, or `type` after `pub`",
                     );
                 } else {
                     self.error_here(
                         "E0100",
                         "expected-item",
-                        "expected top-level declaration (`import`, `pub`, `fn`, `struct`, `enum`, `error`, `trait`, `impl`, `type`, or `test`)",
+                        "expected top-level declaration (`import`, `pub`, `fn`, `extern`, `struct`, `enum`, `error`, `trait`, `impl`, `type`, or `test`)",
                     );
                 }
                 Err(())
@@ -912,6 +914,38 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_extern_fn(&mut self, pub_span: Option<Span>) -> Result<ExternFnDecl, ()> {
+        let kw_span = self.expect(TokenKind::Extern, "expected `extern`")?;
+        let start = pub_span.unwrap_or(kw_span);
+        let c_name = if let TokenKind::StrLit(s) = self.current_kind().clone() {
+            self.advance();
+            Some(s)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Fn, "expected `fn` after `extern`")?;
+        let (name, _) = self.expect_ident("extern function name")?;
+        let params = self.parse_param_list()?;
+        let mut end = self.prev_span();
+        let ret_type = if self.peek_non_newline_is(TokenKind::Arrow) {
+            self.skip_newlines();
+            self.advance();
+            let ty = self.parse_type()?;
+            end = ty.span();
+            Some(ty)
+        } else {
+            None
+        };
+        Ok(ExternFnDecl {
+            is_pub: pub_span.is_some(),
+            name,
+            c_name,
+            params,
+            ret_type,
+            span: start.merge(end),
+        })
+    }
+
     fn parse_test(&mut self) -> Result<TestDecl, ()> {
         let start = self.expect(TokenKind::Test, "expected `test`")?;
         let name = match self.current_kind().clone() {
@@ -941,6 +975,55 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
             let end = self.expect(TokenKind::RParen, "expected `)` in unit type `()`")?;
             return Ok(TypeExpr::Unit(start.merge(end)));
+        }
+
+        if self.check(TokenKind::Fn) {
+            let start = self.current_span();
+            self.advance();
+            self.expect(TokenKind::LParen, "expected `(` after `fn` in function type")?;
+            let mut params = Vec::new();
+            let rparen_span = loop {
+                self.skip_newlines();
+                if self.check(TokenKind::RParen) {
+                    let sp = self.current_span();
+                    self.advance();
+                    break sp;
+                }
+                if self.is_eof() {
+                    self.error_here(
+                        "E0101",
+                        "unclosed-paren",
+                        "expected `)` in function type parameter list",
+                    );
+                    return Err(());
+                }
+                params.push(self.parse_type()?);
+                self.skip_newlines();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else if !self.check(TokenKind::RParen) {
+                    self.error_here(
+                        "E0101",
+                        "unexpected-token",
+                        "expected `,` or `)` in function type",
+                    );
+                    return Err(());
+                }
+            };
+            let (ret, end) = if self.peek_non_newline_is(TokenKind::Arrow) {
+                self.skip_newlines();
+                self.advance();
+                let ret_ty = self.parse_type()?;
+                let end = ret_ty.span();
+                (ret_ty, end)
+            } else {
+                (TypeExpr::Unit(rparen_span), rparen_span)
+            };
+            return Ok(TypeExpr::Fn {
+                params,
+                ret: Box::new(ret),
+                span: start.merge(end),
+            });
         }
 
         let (name, start) = self.expect_ident("type name")?;
@@ -1876,11 +1959,93 @@ impl<'a> Parser<'a> {
             TokenKind::Spawn => self.parse_spawn_expr(),
             TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => self.parse_match_expr(),
+            TokenKind::Pipe => self.parse_closure_expr(),
             _ => {
                 self.error_here("E0101", "expected-expr", "expected expression");
                 Err(())
             }
         }
+    }
+
+    fn parse_closure_expr(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::Pipe, "expected `|`")?;
+        let mut params = Vec::new();
+
+        if self.check(TokenKind::Pipe) {
+            self.advance();
+        } else {
+            loop {
+                self.skip_newlines();
+                if self.check(TokenKind::Pipe) {
+                    self.advance();
+                    break;
+                }
+                if self.is_eof() {
+                    self.error_here(
+                        "E0101",
+                        "unclosed-pipe",
+                        "expected `|` in closure parameter list",
+                    );
+                    return Err(());
+                }
+                let (pname, pstart) = self.expect_ident("closure parameter name")?;
+                let (ty, end) = if self.check(TokenKind::Colon) {
+                    self.advance();
+                    self.skip_newlines();
+                    let t = self.parse_type()?;
+                    let tspan = t.span();
+                    (Some(t), tspan)
+                } else {
+                    (None, pstart)
+                };
+                params.push(ClosureParam {
+                    name: pname,
+                    ty,
+                    span: pstart.merge(end),
+                });
+
+                self.skip_newlines();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else if !self.check(TokenKind::Pipe) {
+                    self.error_here(
+                        "E0101",
+                        "unexpected-token",
+                        "expected `,` or `|` in closure parameter list",
+                    );
+                    return Err(());
+                }
+            }
+        }
+
+        let ret_type = if self.check(TokenKind::Arrow) {
+            self.advance();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+
+        self.skip_newlines();
+        let body = if self.check(TokenKind::LBrace) {
+            let blk = self.parse_block()?;
+            let bspan = blk.span;
+            Expr {
+                kind: ExprKind::Block(blk),
+                span: bspan,
+            }
+        } else {
+            self.parse_expr()?
+        };
+
+        let span = start.merge(body.span);
+        Ok(Expr {
+            kind: ExprKind::Closure {
+                params,
+                ret_type,
+                body: Box::new(body),
+            },
+            span,
+        })
     }
 
     fn parse_struct_lit(
@@ -1986,6 +2151,7 @@ fn token_desc(kind: &TokenKind) -> &'static str {
         TokenKind::SelfKw => "`self`",
         TokenKind::Scope => "`scope`",
         TokenKind::Spawn => "`spawn`",
+        TokenKind::Extern => "`extern`",
         TokenKind::LParen => "`(`",
         TokenKind::RParen => "`)`",
         TokenKind::LBrace => "`{`",
@@ -2594,5 +2760,242 @@ fn nested(raw: Str, items: List[Bool], idx: Int) {
             .items
             .iter()
             .any(|i| matches!(i, Item::Fn(f) if f.name == "ok")));
+    }
+
+    #[test]
+    fn parse_v03_extern_fn_types_and_closures() {
+        let prog = parse_ok(
+            r#"
+extern fn c_rand() -> Int32
+pub extern "c_abs" fn abs_val(x: Int) -> Int
+extern fn log_msg(s: Str)
+
+fn apply(f: fn(Int, Int) -> Int, cb: fn(Str), a: Int, b: Int) -> fn() -> Int {
+    let c0 = || 42
+    let c1 = |x| x * 2
+    let c2 = |x: Int, y: Int| -> Int {
+        return f(x, y)
+    }
+    let c3 = |x| {
+        let tmp = x + 1
+        tmp
+    }
+    let xs = [1, 2, 3]
+    let mapped = xs.map(|x| x + 1).filter(|x| x > 1)
+    let called = (|x| x + 1)(5)
+    let nested = |x| |y| x + y
+    let zero_block = || -> Int { return 42 }
+    let with_struct = |x| Point { x: x, y: 0 }
+    let ho = |g: fn(Int) -> Int| -> fn(Int) -> Int { return g }
+    if |x| x > 0 {
+        cb("cond")
+    }
+    cb("hi")
+    return c0
+}
+"#,
+        );
+        assert_eq!(prog.items.len(), 4);
+
+        match &prog.items[0] {
+            Item::ExternFn(ef) => {
+                assert!(!ef.is_pub);
+                assert_eq!(ef.c_name, None);
+                assert_eq!(ef.name, "c_rand");
+                assert!(ef.params.is_empty());
+                assert!(matches!(
+                    &ef.ret_type,
+                    Some(TypeExpr::Named { name, .. }) if name == "Int32"
+                ));
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        match &prog.items[1] {
+            Item::ExternFn(ef) => {
+                assert!(ef.is_pub);
+                assert_eq!(ef.c_name.as_deref(), Some("c_abs"));
+                assert_eq!(ef.name, "abs_val");
+                assert_eq!(ef.params.len(), 1);
+                assert!(ef.ret_type.is_some());
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        match &prog.items[2] {
+            Item::ExternFn(ef) => {
+                assert!(!ef.is_pub);
+                assert_eq!(ef.c_name, None);
+                assert_eq!(ef.name, "log_msg");
+                assert_eq!(ef.params.len(), 1);
+                assert!(ef.ret_type.is_none());
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        match &prog.items[3] {
+            Item::Fn(f) => {
+                assert!(matches!(
+                    &f.params[0].ty,
+                    TypeExpr::Fn { params, ret, .. }
+                        if params.len() == 2
+                            && matches!(&**ret, TypeExpr::Named { name, .. } if name == "Int")
+                ));
+                assert!(matches!(
+                    &f.params[1].ty,
+                    TypeExpr::Fn { params, ret, .. }
+                        if params.len() == 1 && matches!(&**ret, TypeExpr::Unit(_))
+                ));
+                assert!(matches!(
+                    &f.ret_type,
+                    Some(TypeExpr::Fn { params, ret, .. })
+                        if params.is_empty()
+                            && matches!(&**ret, TypeExpr::Named { name, .. } if name == "Int")
+                ));
+
+                // c0 = || 42
+                if let Stmt::Let { value, .. } = &f.body.stmts[0] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { params, ret_type: None, body }
+                            if params.is_empty() && matches!(body.kind, ExprKind::Int(42))
+                    ));
+                } else {
+                    panic!("expected c0");
+                }
+
+                // c1 = |x| x * 2
+                if let Stmt::Let { value, .. } = &f.body.stmts[1] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { params, ret_type: None, body }
+                            if params.len() == 1
+                                && params[0].name == "x"
+                                && params[0].ty.is_none()
+                                && matches!(body.kind, ExprKind::Binary { op: BinOp::Mul, .. })
+                    ));
+                } else {
+                    panic!("expected c1");
+                }
+
+                // c2 = |x: Int, y: Int| -> Int { return f(x, y) }
+                if let Stmt::Let { value, .. } = &f.body.stmts[2] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { params, ret_type: Some(_), body }
+                            if params.len() == 2
+                                && params[0].ty.is_some()
+                                && params[1].ty.is_some()
+                                && matches!(body.kind, ExprKind::Block(_))
+                    ));
+                } else {
+                    panic!("expected c2");
+                }
+
+                // c3 = |x| { ... }
+                if let Stmt::Let { value, .. } = &f.body.stmts[3] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { params, ret_type: None, body }
+                            if params.len() == 1 && matches!(body.kind, ExprKind::Block(_))
+                    ));
+                } else {
+                    panic!("expected c3");
+                }
+
+                // mapped = xs.map(...).filter(...)
+                if let Stmt::Let { value, .. } = &f.body.stmts[5] {
+                    assert!(matches!(&value.kind, ExprKind::Call { .. }));
+                } else {
+                    panic!("expected mapped");
+                }
+
+                // called = (|x| x + 1)(5)
+                if let Stmt::Let { value, .. } = &f.body.stmts[6] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Call { callee, args, .. }
+                            if matches!(callee.kind, ExprKind::Closure { .. }) && args.len() == 1
+                    ));
+                } else {
+                    panic!("expected called");
+                }
+
+                // nested = |x| |y| x + y
+                if let Stmt::Let { value, .. } = &f.body.stmts[7] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { body, .. }
+                            if matches!(body.kind, ExprKind::Closure { .. })
+                    ));
+                } else {
+                    panic!("expected nested");
+                }
+
+                // zero_block = || -> Int { return 42 }
+                if let Stmt::Let { value, .. } = &f.body.stmts[8] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { params, ret_type: Some(_), body }
+                            if params.is_empty() && matches!(body.kind, ExprKind::Block(_))
+                    ));
+                } else {
+                    panic!("expected zero_block");
+                }
+
+                // with_struct = |x| Point { x: x, y: 0 }
+                if let Stmt::Let { value, .. } = &f.body.stmts[9] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure { body, .. }
+                            if matches!(body.kind, ExprKind::StructLit { .. })
+                    ));
+                } else {
+                    panic!("expected with_struct");
+                }
+
+                // ho = |g: fn(Int) -> Int| -> fn(Int) -> Int { return g }
+                if let Stmt::Let { value, .. } = &f.body.stmts[10] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::Closure {
+                            params,
+                            ret_type: Some(TypeExpr::Fn { .. }),
+                            body
+                        } if params.len() == 1
+                            && matches!(&params[0].ty, Some(TypeExpr::Fn { .. }))
+                            && matches!(body.kind, ExprKind::Block(_))
+                    ));
+                } else {
+                    panic!("expected ho");
+                }
+
+                // if |x| x > 0 { ... }
+                if let Stmt::Expr(Expr {
+                    kind: ExprKind::If { cond, .. },
+                    ..
+                }) = &f.body.stmts[11]
+                {
+                    assert!(matches!(&cond.kind, ExprKind::Closure { .. }));
+                } else {
+                    panic!("expected if with closure");
+                }
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // Error recovery for extern and closures
+        let (tokens, _) =
+            tokenize("extern 123\nextern fn ok() -> Int\nfn after() { let x = |a|\n }\nfn tail() {}");
+        let (rec, diags) = parse(&tokens);
+        assert!(diags.has_errors());
+        assert!(rec
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::ExternFn(ef) if ef.name == "ok")));
+        assert!(rec
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Fn(f) if f.name == "tail")));
     }
 }

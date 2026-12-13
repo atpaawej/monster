@@ -669,6 +669,7 @@ impl<'a> Lexer<'a> {
             "self" => TokenKind::SelfKw,
             "scope" => TokenKind::Scope,
             "spawn" => TokenKind::Spawn,
+            "extern" => TokenKind::Extern,
             _ => TokenKind::Ident(text.to_string()),
         };
         self.make_token(kind, start_pos, start_line, start_col)
@@ -695,7 +696,7 @@ mod tests {
     #[test]
     fn lex_keywords_and_idents() {
         let k = kinds(
-            "fn let mut type distinct where struct enum error if else match for in while loop break continue return fail catch uses with test requires ensures true false and or not as import pub impl trait self scope spawn Self foo _ _bar1",
+            "fn let mut type distinct where struct enum error if else match for in while loop break continue return fail catch uses with test requires ensures true false and or not as import pub impl trait self scope spawn extern Self foo _ _bar1",
         );
         assert_eq!(
             k,
@@ -739,10 +740,46 @@ mod tests {
                 TokenKind::SelfKw,
                 TokenKind::Scope,
                 TokenKind::Spawn,
+                TokenKind::Extern,
                 TokenKind::Ident("Self".into()),
                 TokenKind::Ident("foo".into()),
                 TokenKind::Ident("_".into()),
                 TokenKind::Ident("_bar1".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_v03_extern_and_closures() {
+        let k = kinds("extern \"c_abs\" fn abs(x: Int) -> Int\n|| 42\n|x, y| x + y");
+        assert_eq!(
+            k,
+            vec![
+                TokenKind::Extern,
+                TokenKind::StrLit("c_abs".into()),
+                TokenKind::Fn,
+                TokenKind::Ident("abs".into()),
+                TokenKind::LParen,
+                TokenKind::Ident("x".into()),
+                TokenKind::Colon,
+                TokenKind::Ident("Int".into()),
+                TokenKind::RParen,
+                TokenKind::Arrow,
+                TokenKind::Ident("Int".into()),
+                TokenKind::Newline,
+                TokenKind::Pipe,
+                TokenKind::Pipe,
+                TokenKind::IntLit(42),
+                TokenKind::Newline,
+                TokenKind::Pipe,
+                TokenKind::Ident("x".into()),
+                TokenKind::Comma,
+                TokenKind::Ident("y".into()),
+                TokenKind::Pipe,
+                TokenKind::Ident("x".into()),
+                TokenKind::Plus,
+                TokenKind::Ident("y".into()),
                 TokenKind::Eof,
             ]
         );

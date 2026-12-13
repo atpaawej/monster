@@ -1,0 +1,83 @@
+type Port = distinct Int where 1..=65535
+
+struct TaskRow {
+    id: Str
+    title: Str
+    done: Str
+}
+
+fn main() uses (Io, Net, Db) {
+    let nums = [1, 2, 3, 4, 5, 6]
+    let doubled_evens = nums.filter(|n| n % 2 == 0).map(|n| n * 10)
+    Io.println(Str.concat("Closures map/filter: ", Json.encode(doubled_evens)))
+    let db = Db.memory() catch err {
+        Io.eprintln(err)
+        return
+    }
+    let _created = db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, done INTEGER)", []) catch err {
+        Io.eprintln(err)
+        return
+    }
+    let _ins1 = db.exec("INSERT INTO tasks (title, done) VALUES (?1, ?2)", ["Build Monster v0.3", "1"]) catch _e {
+        return
+    }
+    let _ins2 = db.exec("INSERT INTO tasks (title, done) VALUES (?1, ?2)", ["Ship installer", "0"]) catch _e {
+        return
+    }
+    let rows = db.query("SELECT id, title, done FROM tasks ORDER BY id", []) catch err {
+        Io.eprintln(err)
+        return
+    }
+    let pending = rows.filter(|r| (r.get("done") ?? "0") == "0").map(|r| r.get("title") ?? "")
+    Io.println(Str.concat("SQLite pending tasks: ", Json.encode(pending)))
+    db.close()
+    let port = Port(18923)
+    scope {
+        let srv = spawn Http.serve_n(port, 2, |req| {
+            if req.path == "/health" {
+                return Http.json("{\"status\":\"ok\"}")
+            }
+            if req.path == "/tasks" {
+                return Http.json(Json.encode(pending))
+            }
+            return Http.status(404, "not found")
+        })
+        let r1 = Net.http_get("http://127.0.0.1:18923/health")
+        match r1 {
+            Result.Ok(body) => Io.println(Str.concat("HTTP GET /health -> ", body))
+            Result.Err(e) => Io.eprintln(Str.concat("GET /health failed: ", e))
+        }
+        let r2 = Net.http_get("http://127.0.0.1:18923/tasks")
+        match r2 {
+            Result.Ok(body) => Io.println(Str.concat("HTTP GET /tasks  -> ", body))
+            Result.Err(e) => Io.eprintln(Str.concat("GET /tasks failed: ", e))
+        }
+        let _srv_res = srv.join()
+    }
+}
+
+test "v03 closures sqlite and http" {
+    let items = [10, 20, 30]
+    let sum_check = items.map(|x| x + 1).any(|x| x == 31)
+    assert(sum_check)
+    let db = Db.memory() catch _e {
+        assert(false)
+        return
+    }
+    let _t = db.exec("CREATE TABLE kv (k TEXT, v TEXT)", []) catch _e {
+        assert(false)
+        return
+    }
+    let _i = db.exec("INSERT INTO kv (k, v) VALUES (?1, ?2)", ["lang", "monster"]) catch _e {
+        assert(false)
+        return
+    }
+    let res = db.query("SELECT v FROM kv WHERE k = ?1", ["lang"]) catch _e {
+        assert(false)
+        return
+    }
+    assert_eq(res.len(), 1)
+    let first = res[0] ?? Map.new()
+    assert_eq(first.get("v") ?? "", "monster")
+    db.close()
+}

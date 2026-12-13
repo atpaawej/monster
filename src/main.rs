@@ -7,9 +7,11 @@ use monster::ast::{BinOp, Item, Program, RefineTarget, Refinement, TypeParam};
 use monster::checker;
 use monster::codegen;
 use monster::diag::DiagnosticBag;
+use monster::doctor;
 use monster::fmt;
 use monster::lsp;
 use monster::module;
+use monster::pkg;
 use monster::types::CheckedProgram;
 
 fn main() {
@@ -27,6 +29,13 @@ fn main() {
         "fmt" => cmd_fmt(&args[1..]),
         "ctx" => cmd_ctx(&args[1..]),
         "lsp" => cmd_lsp(&args[1..]),
+        "new" => cmd_new_cli(&args[1..]),
+        "init" => cmd_init_cli(&args[1..]),
+        "add" => cmd_add_cli(&args[1..]),
+        "install" => cmd_install_cli(&args[1..]),
+        "doctor" => cmd_doctor_cli(&args[1..]),
+        "upgrade" => cmd_upgrade_cli(&args[1..]),
+        "uninstall" => cmd_uninstall_cli(&args[1..]),
         other => {
             eprintln!("unknown command `{}`\n", other);
             print_help();
@@ -38,17 +47,80 @@ fn main() {
 
 fn print_help() {
     println!(
-        "monster v0.2.0 — AI-agent-native compiled language
+        "monster v0.3.0 — AI-agent-native compiled language
 
 USAGE:
+  monster new   <name>                  Scaffold a new Monster project
+  monster init                          Initialize Monster project in current directory
+  monster add   <path|github-url>       Add a dependency to monster.toml & monster.lock
+  monster install                       Install dependencies from monster.toml
   monster check [file.mon] [--json]     Type, refinement, trait, and effect check
-  monster build [file.mon] [-o <bin>]   Compile to native binary via C11 + gcc (-O3)
+  monster build [file.mon] [-o <bin>]   Compile to native binary via C11 (-O3)
   monster run   [file.mon] [-- args...] Compile and run main()
   monster test  [file.mon]              Compile and run all inline test blocks
   monster fmt   <file.mon> [--check]    Format to canonical Monster style
   monster ctx   [file.mon]              Print compact API & contract summary for AI agents
-  monster lsp                           Start Language Server Protocol (stdio JSON-RPC)"
+  monster lsp                           Start Language Server Protocol (stdio JSON-RPC)
+  monster doctor                        Verify C compiler, pthreads, SQLite, OpenSSL, PATH
+  monster upgrade                       Upgrade Monster from GitHub Releases
+  monster uninstall                     Remove ~/.monster installation"
     );
+}
+
+fn cmd_new_cli(args: &[String]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("usage: monster new <name>");
+        return 2;
+    }
+    pkg::cmd_new(&args[0])
+}
+
+fn cmd_init_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster init");
+        return 2;
+    }
+    pkg::cmd_init()
+}
+
+fn cmd_add_cli(args: &[String]) -> i32 {
+    if args.len() != 1 {
+        eprintln!("usage: monster add <path|github-url>");
+        return 2;
+    }
+    pkg::cmd_add(&args[0])
+}
+
+fn cmd_install_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster install");
+        return 2;
+    }
+    pkg::cmd_install()
+}
+
+fn cmd_doctor_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster doctor");
+        return 2;
+    }
+    doctor::cmd_doctor()
+}
+
+fn cmd_upgrade_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster upgrade");
+        return 2;
+    }
+    doctor::cmd_upgrade()
+}
+
+fn cmd_uninstall_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: monster uninstall");
+        return 2;
+    }
+    doctor::cmd_uninstall()
 }
 
 fn resolve_entry_arg(maybe_file: Option<&str>) -> Result<String, i32> {
@@ -136,6 +208,11 @@ fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), 
         return Err(1);
     };
 
+    let Some(cc) = doctor::detect_cc() else {
+        eprintln!("error: no C compiler found (`cc`, `gcc`, or `clang`); run `monster doctor`");
+        return Err(1);
+    };
+
     let c_code = codegen::generate_c(&checked, test_mode);
     let stamp = format!(
         "monster_{}_{}.c",
@@ -151,8 +228,8 @@ fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), 
         return Err(1);
     }
 
-    let status = Command::new("gcc")
-        .arg("-std=c11")
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=c11")
         .arg("-O3")
         .arg("-pthread")
         .arg("-Wall")
@@ -162,19 +239,26 @@ fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), 
         .arg("-Wno-unused-variable")
         .arg("-o")
         .arg(out_bin)
-        .arg(&c_path)
-        .status();
+        .arg(&c_path);
 
+    if checked.needs_sqlite {
+        cmd.arg("-lsqlite3");
+    }
+    if checked.needs_tls {
+        cmd.arg("-lssl").arg("-lcrypto");
+    }
+
+    let status = cmd.status();
     let _ = fs::remove_file(&c_path);
 
     match status {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => {
-            eprintln!("error: gcc exited with status {:?}", s.code());
+            eprintln!("error: {} exited with status {:?}", cc, s.code());
             Err(1)
         }
         Err(e) => {
-            eprintln!("error: failed to invoke gcc: {}", e);
+            eprintln!("error: failed to invoke {}: {}", cc, e);
             Err(1)
         }
     }
@@ -248,7 +332,7 @@ fn run_temp_binary(file: &str, test_mode: bool, extra_args: &[String]) -> i32 {
 fn cmd_run(args: &[String]) -> i32 {
     if args.is_empty() {
         let Ok(entry) = resolve_entry_arg(None) else {
-            eprintln!("usage: monster run <file.mon> [-- args...]");
+            eprintln!("usage: monster run [file.mon] [-- args...]");
             return 2;
         };
         return run_temp_binary(&entry, false, &[]);
@@ -467,6 +551,25 @@ fn cmd_ctx(args: &[String]) -> i32 {
                     )
                 );
             }
+            Item::ExternFn(ef) => {
+                let p = if ef.is_pub { "pub " } else { "" };
+                let cname = ef
+                    .c_name
+                    .as_ref()
+                    .map(|c| format!(" \"{}\"", c))
+                    .unwrap_or_default();
+                let ps: Vec<String> = ef
+                    .params
+                    .iter()
+                    .map(|par| format!("{}: {}", par.name, fmt_type_expr(&par.ty)))
+                    .collect();
+                let ret = ef
+                    .ret_type
+                    .as_ref()
+                    .map(fmt_type_expr)
+                    .unwrap_or_else(|| "Unit".into());
+                println!("{}extern{} fn {}({}) -> {}", p, cname, ef.name, ps.join(", "), ret);
+            }
             Item::Test(t) => {
                 println!("test \"{}\"", t.name);
             }
@@ -525,6 +628,10 @@ fn fmt_sig(
 fn fmt_type_expr(ty: &monster::ast::TypeExpr) -> String {
     match ty {
         monster::ast::TypeExpr::Unit(_) => "Unit".into(),
+        monster::ast::TypeExpr::Fn { params, ret, .. } => {
+            let ps: Vec<String> = params.iter().map(fmt_type_expr).collect();
+            format!("fn({}) -> {}", ps.join(", "), fmt_type_expr(ret))
+        }
         monster::ast::TypeExpr::Named { name, args, .. } => {
             if args.is_empty() {
                 name.clone()

@@ -7,7 +7,8 @@ use crate::ast::{
 };
 use crate::span::Span;
 use crate::types::{
-    CheckedProgram, EnumInfo, FnSig, SelfMode, StructInfo, Type, TypeAliasInfo, VariantInfo,
+    CheckedProgram, EnumInfo, ExternFnSig, FnSig, SelfMode, StructInfo, Type, TypeAliasInfo,
+    VariantInfo,
 };
 
 pub fn generate_c(checked: &CheckedProgram, test_mode: bool) -> String {
@@ -49,8 +50,11 @@ struct Codegen<'a> {
     out: String,
     spawn_buf: String,
     spawn_counter: usize,
+    closure_counter: usize,
     has_concurrency: bool,
     has_net: bool,
+    has_http: bool,
+    has_http_server: bool,
     has_json: bool,
 
     lists: BTreeMap<String, Type>,
@@ -60,11 +64,13 @@ struct Codegen<'a> {
     results: BTreeMap<String, (Type, Type)>,
     tries: BTreeMap<String, (Type, Type)>,
     tasks: BTreeMap<String, Type>,
+    fn_types: BTreeMap<String, (Vec<Type>, Type)>,
 
     generic_structs: BTreeMap<String, (String, Vec<Type>)>,
     generic_enums: BTreeMap<String, (String, Vec<Type>)>,
     mono_fns: BTreeSet<MonoFnKey>,
     mono_methods: BTreeSet<MonoMethodKey>,
+    wrapped_fn_values: HashSet<String>,
     json_types: BTreeMap<String, Type>,
 
     hash_types: BTreeMap<String, Type>,
@@ -79,8 +85,11 @@ impl<'a> Codegen<'a> {
             out: String::with_capacity(16384),
             spawn_buf: String::new(),
             spawn_counter: 0,
-            has_concurrency: false,
-            has_net: false,
+            closure_counter: 0,
+            has_concurrency: checked.needs_pthread,
+            has_net: checked.needs_tls,
+            has_http: false,
+            has_http_server: false,
             has_json: !checked.json_types.is_empty(),
             lists: BTreeMap::new(),
             maps: BTreeMap::new(),
@@ -89,10 +98,12 @@ impl<'a> Codegen<'a> {
             results: BTreeMap::new(),
             tries: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            fn_types: BTreeMap::new(),
             generic_structs: BTreeMap::new(),
             generic_enums: BTreeMap::new(),
             mono_fns: BTreeSet::new(),
             mono_methods: BTreeSet::new(),
+            wrapped_fn_values: HashSet::new(),
             json_types: BTreeMap::new(),
             hash_types: BTreeMap::new(),
             needs_drop_cache: HashMap::new(),
@@ -102,6 +113,12 @@ impl<'a> Codegen<'a> {
     fn next_spawn_id(&mut self) -> usize {
         let id = self.spawn_counter;
         self.spawn_counter += 1;
+        id
+    }
+
+    fn next_closure_id(&mut self) -> usize {
+        let id = self.closure_counter;
+        self.closure_counter += 1;
         id
     }
 
@@ -142,6 +159,10 @@ impl<'a> Codegen<'a> {
                 Box::new(self.canonical_type(&err)),
             ),
             Type::Task(inner) => Type::Task(Box::new(self.canonical_type(&inner))),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params.iter().map(|p| self.canonical_type(p)).collect(),
+                ret: Box::new(self.canonical_type(&ret)),
+            },
             Type::GenericStruct(name, args) => Type::GenericStruct(
                 name,
                 args.into_iter().map(|a| self.canonical_type(&a)).collect(),
@@ -183,6 +204,13 @@ impl<'a> Codegen<'a> {
                 Box::new(Self::subst_type_with(err, subst)),
             ),
             Type::Task(inner) => Type::Task(Box::new(Self::subst_type_with(inner, subst))),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|p| Self::subst_type_with(p, subst))
+                    .collect(),
+                ret: Box::new(Self::subst_type_with(ret, subst)),
+            },
             Type::GenericStruct(name, args) => Type::GenericStruct(
                 name.clone(),
                 args.iter()
@@ -208,6 +236,9 @@ impl<'a> Codegen<'a> {
             Type::Map(k, v) | Type::Result(k, v) => {
                 Self::type_has_type_param(k) || Self::type_has_type_param(v)
             }
+            Type::Fn { params, ret } => {
+                params.iter().any(Self::type_has_type_param) || Self::type_has_type_param(ret)
+            }
             Type::GenericStruct(_, args) | Type::GenericEnum(_, args) => {
                 args.iter().any(Self::type_has_type_param)
             }
@@ -224,6 +255,15 @@ impl<'a> Codegen<'a> {
             Type::Bool => "bool".to_string(),
             Type::Str => "MnStr".to_string(),
             Type::Unit | Type::Unknown => "uint8_t".to_string(),
+            Type::DbConn => "MnDbConn".to_string(),
+            Type::Fn { params, ret } => {
+                let pids: Vec<String> = if params.is_empty() {
+                    vec!["void".to_string()]
+                } else {
+                    params.iter().map(|p| self.c_type_id(p)).collect()
+                };
+                format!("MnFn_{}__ret_{}", pids.join("_"), self.c_type_id(&ret))
+            }
             Type::Struct(name) => format!("MnS_{}", sanitize_ident(&name)),
             Type::GenericStruct(name, args) => {
                 let arg_ids: Vec<String> = args.iter().map(|a| self.c_type_id(a)).collect();
@@ -268,6 +308,11 @@ impl<'a> Codegen<'a> {
             Type::Bool => "Bool".to_string(),
             Type::Str => "Str".to_string(),
             Type::Unit | Type::Unknown => "Unit".to_string(),
+            Type::DbConn => "DbConn".to_string(),
+            Type::Fn { params, ret } => {
+                let pids: Vec<String> = params.iter().map(|p| self.json_type_id(p)).collect();
+                format!("Fn_{}__ret_{}", pids.join("_"), self.json_type_id(ret))
+            }
             Type::Distinct(name) => format!("D_{}", sanitize_ident(name)),
             Type::Struct(name) => format!("St_{}", sanitize_ident(name)),
             Type::GenericStruct(name, args) => {
@@ -300,6 +345,8 @@ impl<'a> Codegen<'a> {
             Type::Float => "0.0",
             Type::Bool => "false",
             Type::Str
+            | Type::DbConn
+            | Type::Fn { .. }
             | Type::Struct(_)
             | Type::GenericStruct(_, _)
             | Type::Enum(_)
@@ -317,12 +364,29 @@ impl<'a> Codegen<'a> {
 
     fn struct_fields(&self, ty: &Type) -> Vec<(String, Type)> {
         match self.canonical_type(ty) {
-            Type::Struct(name) => self
-                .checked
-                .structs
-                .get(&name)
-                .map(|s| s.fields.clone())
-                .unwrap_or_default(),
+            Type::Struct(name) => {
+                if let Some(s) = self.checked.structs.get(&name) {
+                    s.fields.clone()
+                } else if name == "HttpReq" {
+                    vec![
+                        ("method".to_string(), Type::Str),
+                        ("path".to_string(), Type::Str),
+                        ("body".to_string(), Type::Str),
+                        (
+                            "headers".to_string(),
+                            Type::Map(Box::new(Type::Str), Box::new(Type::Str)),
+                        ),
+                    ]
+                } else if name == "HttpRes" {
+                    vec![
+                        ("status".to_string(), Type::Int),
+                        ("body".to_string(), Type::Str),
+                        ("content_type".to_string(), Type::Str),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
             Type::GenericStruct(name, args) => {
                 if let Some(s) = self.checked.structs.get(&name) {
                     let subst: HashMap<String, Type> = s
@@ -404,7 +468,12 @@ impl<'a> Codegen<'a> {
             return false;
         }
         let res = match &canon {
-            Type::Str | Type::List(_) | Type::Map(_, _) | Type::Set(_) => true,
+            Type::Str
+            | Type::DbConn
+            | Type::Fn { .. }
+            | Type::List(_)
+            | Type::Map(_, _)
+            | Type::Set(_) => true,
             Type::Option(inner) => self.type_needs_drop_rec(inner, visiting),
             Type::Result(ok, err) => {
                 self.type_needs_drop_rec(ok, visiting) || self.type_needs_drop_rec(err, visiting)
@@ -433,6 +502,8 @@ impl<'a> Codegen<'a> {
         matches!(
             canon,
             Type::Str
+                | Type::DbConn
+                | Type::Fn { .. }
                 | Type::List(_)
                 | Type::Map(_, _)
                 | Type::Set(_)
@@ -515,6 +586,14 @@ impl<'a> Codegen<'a> {
                 self.tasks.insert(id, (**inner).clone());
                 self.register_type_rec(inner, seen);
             }
+            Type::Fn { params, ret } => {
+                let id = self.c_type_id(&canon);
+                self.fn_types.insert(id, (params.clone(), (**ret).clone()));
+                for p in params {
+                    self.register_type_rec(p, seen);
+                }
+                self.register_type_rec(ret, seen);
+            }
             Type::GenericStruct(name, args) => {
                 let id = self.c_type_id(&canon);
                 self.generic_structs
@@ -532,7 +611,10 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
-            Type::Struct(_) => {
+            Type::Struct(sname) => {
+                if sname == "HttpReq" || sname == "HttpRes" {
+                    self.has_http = true;
+                }
                 for (_, fty) in self.struct_fields(&canon) {
                     self.register_type_rec(&fty, seen);
                 }
@@ -618,6 +700,13 @@ impl<'a> Codegen<'a> {
     fn resolve_type_expr_with(&self, te: &TypeExpr, subst: &HashMap<String, Type>) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Fn { params, ret, .. } => Type::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.resolve_type_expr_with(p, subst))
+                    .collect(),
+                ret: Box::new(self.resolve_type_expr_with(ret, subst)),
+            },
             TypeExpr::Named { name, args, .. } => {
                 if let Some(t) = subst.get(name) {
                     return t.clone();
@@ -630,6 +719,7 @@ impl<'a> Codegen<'a> {
                     "Bool" => Type::Bool,
                     "Str" => Type::Str,
                     "Unit" => Type::Unit,
+                    "DbConn" => Type::DbConn,
                     "List" if args.len() == 1 => {
                         Type::List(Box::new(self.resolve_type_expr_with(&args[0], subst)))
                     }
@@ -671,6 +761,8 @@ impl<'a> Codegen<'a> {
                             } else {
                                 Type::Enum(other.to_string())
                             }
+                        } else if other == "HttpReq" || other == "HttpRes" {
+                            Type::Struct(other.to_string())
                         } else if self.checked.errors.contains_key(other) {
                             Type::Error(other.to_string())
                         } else if self.checked.type_aliases.contains_key(other) {
@@ -688,13 +780,95 @@ impl<'a> Codegen<'a> {
         match target {
             TypeExpr::Named { name, .. } => Some(name.clone()),
             TypeExpr::Unit(_) => Some("Unit".to_string()),
+            TypeExpr::Fn { .. } => None,
         }
+    }
+
+    fn collect_extern_sigs(&self) -> Vec<ExternFnSig> {
+        let mut map: BTreeMap<String, ExternFnSig> = BTreeMap::new();
+        for (name, sig) in &self.checked.extern_fns {
+            map.insert(name.clone(), sig.clone());
+        }
+        for item in &self.checked.program.items {
+            if let Item::ExternFn(ef) = item {
+                map.entry(ef.name.clone()).or_insert_with(|| ExternFnSig {
+                    name: ef.name.clone(),
+                    c_name: ef.c_name.clone().unwrap_or_else(|| ef.name.clone()),
+                    params: ef
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), self.resolve_type_expr(&p.ty)))
+                        .collect(),
+                    ret: ef
+                        .ret_type
+                        .as_ref()
+                        .map(|t| self.resolve_type_expr(t))
+                        .unwrap_or(Type::Unit),
+                });
+            }
+        }
+        map.into_values().collect()
+    }
+
+    fn find_extern_fn(&self, name: &str) -> Option<ExternFnSig> {
+        if let Some(sig) = self.checked.extern_fns.get(name) {
+            return Some(sig.clone());
+        }
+        for item in &self.checked.program.items {
+            if let Item::ExternFn(ef) = item {
+                if ef.name == name {
+                    return Some(ExternFnSig {
+                        name: ef.name.clone(),
+                        c_name: ef.c_name.clone().unwrap_or_else(|| ef.name.clone()),
+                        params: ef
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type_expr(&p.ty)))
+                            .collect(),
+                        ret: ef
+                            .ret_type
+                            .as_ref()
+                            .map(|t| self.resolve_type_expr(t))
+                            .unwrap_or(Type::Unit),
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn collect_all_types(&mut self) {
         // Always ensure Option[Str] and Option[Int] are registered (in prelude).
         self.options.insert(self.c_type_id(&Type::Str), Type::Str);
         self.options.insert(self.c_type_id(&Type::Int), Type::Int);
+
+        if self.checked.needs_sqlite {
+            let str_map = Type::Map(Box::new(Type::Str), Box::new(Type::Str));
+            let rows_ty = Type::List(Box::new(str_map.clone()));
+            self.register_type(&Type::List(Box::new(Type::Str)));
+            self.register_type(&str_map);
+            self.register_type(&rows_ty);
+            self.register_type(&Type::Result(Box::new(Type::DbConn), Box::new(Type::Str)));
+            self.register_type(&Type::Result(Box::new(Type::Int), Box::new(Type::Str)));
+            self.register_type(&Type::Result(Box::new(rows_ty), Box::new(Type::Str)));
+        }
+
+        for esig in self.collect_extern_sigs() {
+            for (_, pty) in &esig.params {
+                self.register_type(pty);
+            }
+            self.register_type(&esig.ret);
+        }
+
+        let cap_types: Vec<Type> = self
+            .checked
+            .closure_captures
+            .values()
+            .flat_map(|v| v.iter().map(|(_, t)| t.clone()))
+            .collect();
+        for ty in &cap_types {
+            self.register_type(ty);
+        }
 
         let node_types: Vec<Type> = self.checked.node_types.values().cloned().collect();
         for ty in &node_types {
@@ -998,6 +1172,18 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+
+        if self.has_http {
+            self.register_type(&Type::Struct("HttpReq".into()));
+            self.register_type(&Type::Struct("HttpRes".into()));
+        }
+        if self.has_http_server {
+            self.register_type(&Type::Result(Box::new(Type::Unit), Box::new(Type::Str)));
+            self.register_type(&Type::Fn {
+                params: vec![Type::Struct("HttpReq".into())],
+                ret: Box::new(Type::Struct("HttpRes".into())),
+            });
+        }
     }
 
     fn scan_block_for_uses(
@@ -1085,6 +1271,9 @@ impl<'a> Codegen<'a> {
                 type_args,
                 fields,
             } => {
+                if name == "HttpReq" || name == "HttpRes" {
+                    self.has_http = true;
+                }
                 let mut resolved_args: Vec<Type> = Vec::new();
                 if let Some(gargs) = self
                     .checked
@@ -1166,6 +1355,13 @@ impl<'a> Codegen<'a> {
                                 Box::new(Type::Str),
                             ));
                         }
+                        if obj == "Http" {
+                            self.has_http = true;
+                            if method == "serve" || method == "serve_n" {
+                                self.has_net = true;
+                                self.has_http_server = true;
+                            }
+                        }
                         if obj == "Int32" && method == "parse" {
                             self.register_type(&Type::Result(
                                 Box::new(Type::Int32),
@@ -1195,6 +1391,18 @@ impl<'a> Codegen<'a> {
                             } else if let Some(ta0) = call_targs.first() {
                                 self.register_json_type(ta0);
                             }
+                        }
+                    }
+
+                    if method == "map" && args.len() == 1 {
+                        if let Some(Type::Fn { ret, .. }) = self
+                            .checked
+                            .node_types
+                            .get(&(args[0].span.start, args[0].span.end))
+                            .cloned()
+                        {
+                            let sub_ret = Self::subst_type_with(&ret, subst);
+                            self.register_type(&Type::List(Box::new(sub_ret)));
                         }
                     }
 
@@ -1324,6 +1532,47 @@ impl<'a> Codegen<'a> {
             ExprKind::Block(b) => {
                 self.scan_block_for_uses(b, subst, work_fns, work_methods);
             }
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => {
+                let mut p_tys = Vec::with_capacity(params.len());
+                for p in params {
+                    if let Some(te) = &p.ty {
+                        let pt = self.resolve_type_expr_with(te, subst);
+                        self.register_type(&pt);
+                        p_tys.push(pt);
+                    } else if let Some(pt) = self.checked.node_types.get(&(p.span.start, p.span.end))
+                    {
+                        let sub = Self::subst_type_with(pt, subst);
+                        self.register_type(&sub);
+                        p_tys.push(sub);
+                    }
+                }
+                if let Some(te) = ret_type {
+                    let rt = self.resolve_type_expr_with(te, subst);
+                    self.register_type(&rt);
+                    if p_tys.len() == params.len() {
+                        self.register_type(&Type::Fn {
+                            params: p_tys,
+                            ret: Box::new(rt),
+                        });
+                    }
+                }
+                if let Some(caps) = self
+                    .checked
+                    .closure_captures
+                    .get(&(expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    for (_, cty) in caps {
+                        let sub = Self::subst_type_with(&cty, subst);
+                        self.register_type(&sub);
+                    }
+                }
+                self.scan_expr_for_uses(body, subst, work_fns, work_methods);
+            }
             _ => {}
         }
     }
@@ -1336,7 +1585,17 @@ impl<'a> Codegen<'a> {
             ""
         };
         let net_inc = if self.has_net {
-            "#include <sys/types.h>\n#include <sys/socket.h>\n#include <netdb.h>\n#include <unistd.h>\n"
+            "#include <sys/types.h>\n#include <sys/socket.h>\n#include <netinet/in.h>\n#include <arpa/inet.h>\n#include <netdb.h>\n#include <unistd.h>\n"
+        } else {
+            ""
+        };
+        let tls_inc = if self.checked.needs_tls {
+            "#include <openssl/ssl.h>\n#include <openssl/err.h>\n"
+        } else {
+            ""
+        };
+        let sqlite_inc = if self.checked.needs_sqlite {
+            "#include <sqlite3.h>\n"
         } else {
             ""
         };
@@ -1351,7 +1610,8 @@ impl<'a> Codegen<'a> {
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
-{pthread_inc}{net_inc}
+#include <stdatomic.h>
+{pthread_inc}{net_inc}{tls_inc}{sqlite_inc}
 static const bool _mn_test_mode = {test_flag};
 static bool _mn_current_test_failed = false;
 
@@ -1743,6 +2003,40 @@ static inline MnOpt_MnStr mn_env_get(MnCtx* _ctx, MnStr _key) {{
         );
         self.out.push_str(&prelude);
 
+        if self.checked.needs_sqlite {
+            self.out.push_str(
+                r#"typedef struct {
+    _Atomic int64_t refs;
+    sqlite3* db;
+} _MnDbCore;
+
+typedef struct {
+    _MnDbCore* core;
+} MnDbConn;
+
+static inline MnDbConn mn_retain_MnDbConn(MnDbConn _c) {
+    if (_c.core != NULL) {
+        __atomic_add_fetch(&_c.core->refs, 1, __ATOMIC_RELAXED);
+    }
+    return _c;
+}
+
+static inline void mn_drop_MnDbConn(MnDbConn _c) {
+    if (_c.core != NULL) {
+        if (__atomic_sub_fetch(&_c.core->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (_c.core->db != NULL) {
+                sqlite3_close(_c.core->db);
+                _c.core->db = NULL;
+            }
+            free(_c.core);
+        }
+    }
+}
+
+"#,
+            );
+        }
+
         if self.has_concurrency {
             self.out.push_str(
                 r#"typedef struct {
@@ -1793,6 +2087,13 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
             if info.type_params.is_empty() {
                 names.insert(format!("MnS_{}", sanitize_ident(name)));
             }
+        }
+        if self.has_http {
+            names.insert("MnS_HttpReq".to_string());
+            names.insert("MnS_HttpRes".to_string());
+        }
+        for id in self.fn_types.keys() {
+            names.insert(id.clone());
         }
         for id in self.generic_structs.keys() {
             names.insert(id.clone());
@@ -1939,6 +2240,23 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 "struct MnTask_{tid} {{\n    _MnTaskCore_{tid}* _core;\n}};\n"
             );
         }
+        let fn_types: Vec<(String, (Vec<Type>, Type))> = self
+            .fn_types
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, (params, ret)) in fn_types {
+            let ret_c = self.c_type(&ret);
+            let mut p_strs = vec!["void* _env".to_string()];
+            for p in &params {
+                p_strs.push(self.c_type(p));
+            }
+            let _ = writeln!(
+                self.out,
+                "struct {id} {{\n    {ret_c} (*fn)({});\n    void* env;\n    void (*retain_env)(void*);\n    void (*drop_env)(void*);\n}};\n",
+                p_strs.join(", ")
+            );
+        }
     }
 
     fn emit_composite_type_defs(&mut self) {
@@ -1947,6 +2265,10 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
             if info.type_params.is_empty() {
                 all_keys.insert(format!("1_S_{}", name), TypeKey::Struct(name.clone()));
             }
+        }
+        if self.has_http {
+            all_keys.insert("1_S_HttpReq".to_string(), TypeKey::Struct("HttpReq".into()));
+            all_keys.insert("1_S_HttpRes".to_string(), TypeKey::Struct("HttpRes".into()));
         }
         for (id, (name, args)) in &self.generic_structs {
             all_keys.insert(
@@ -2277,6 +2599,19 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 all.insert(self.c_type_id(&t), t);
             }
         }
+        if self.has_http {
+            all.insert("MnS_HttpReq".to_string(), Type::Struct("HttpReq".into()));
+            all.insert("MnS_HttpRes".to_string(), Type::Struct("HttpRes".into()));
+        }
+        for (id, (params, ret)) in &self.fn_types {
+            all.insert(
+                id.clone(),
+                Type::Fn {
+                    params: params.clone(),
+                    ret: Box::new(ret.clone()),
+                },
+            );
+        }
         for (id, (name, args)) in &self.generic_structs {
             all.insert(
                 id.clone(),
@@ -2464,6 +2799,12 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 let variants = self.enum_variants(&canon, true);
                 self.emit_enum_retain_body(&sname, &variants, true);
             }
+            Type::Fn { .. } => {
+                let _ = writeln!(
+                    self.out,
+                    "    if (_v.env != NULL && _v.retain_env != NULL) {{ _v.retain_env(_v.env); }}"
+                );
+            }
             _ => {}
         }
         let _ = writeln!(self.out, "    return _v;\n}}\n");
@@ -2595,6 +2936,12 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 let sname = id.strip_prefix("MnErr_").unwrap_or(id).to_string();
                 let variants = self.enum_variants(&canon, true);
                 self.emit_enum_drop_body(&sname, &variants, true);
+            }
+            Type::Fn { .. } => {
+                let _ = writeln!(
+                    self.out,
+                    "    if (_v.env != NULL && _v.drop_env != NULL) {{ _v.drop_env(_v.env); }}"
+                );
             }
             _ => {
                 let _ = writeln!(self.out, "    (void)_v;");
@@ -3403,9 +3750,288 @@ static inline MnList_MnStr mn_str_lines(MnStr _s) {{
         if self.has_net {
             self.emit_net_helpers();
         }
+        if self.has_http {
+            self.emit_http_helpers();
+        }
+        if self.checked.needs_sqlite {
+            self.emit_sqlite_helpers();
+        }
     }
 
     fn emit_net_helpers(&mut self) {
+        if self.checked.needs_tls {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnRes_MnStr_MnStr _mn_net_http_request(MnCtx* _ctx, MnStr _url, bool _is_post, MnStr _body) {{
+    MnRes_MnStr_MnStr _r = {{0}};
+    if (_ctx != NULL) {{
+        for (int _i = _ctx->net_mock_count - 1; _i >= 0; _i--) {{
+            if (mn_str_eq(_ctx->net_mock_urls[_i], _url)) {{
+                _r.is_err = false;
+                _r.val.ok = mn_retain_MnStr(_ctx->net_mock_resps[_i]);
+                return _r;
+            }}
+        }}
+    }}
+    bool _is_tls = false;
+    int64_t _scheme_len = 0;
+    if (_url.len >= 8 && memcmp(_url.data, "https://", 8) == 0) {{
+        _is_tls = true;
+        _scheme_len = 8;
+    }} else if (_url.len >= 7 && memcmp(_url.data, "http://", 7) == 0) {{
+        _is_tls = false;
+        _scheme_len = 7;
+    }} else {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("unsupported or invalid URL (expected http:// or https://)", 56);
+        return _r;
+    }}
+    const char* _rest = _url.data + _scheme_len;
+    int64_t _rlen = _url.len - _scheme_len;
+    int64_t _slash = 0;
+    while (_slash < _rlen && _rest[_slash] != '/') _slash++;
+    int64_t _hostport_len = _slash;
+    int64_t _colon = 0;
+    while (_colon < _hostport_len && _rest[_colon] != ':') _colon++;
+    if (_colon == 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("missing host in URL", 19);
+        return _r;
+    }}
+    char* _host = (char*)malloc((size_t)_colon + 1);
+    if (!_host) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_host, _rest, (size_t)_colon);
+    _host[_colon] = '\0';
+    char _port[16];
+    if (_colon < _hostport_len) {{
+        int64_t _plen = _hostport_len - _colon - 1;
+        if (_plen <= 0 || _plen >= 15) {{
+            free(_host);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("invalid port in URL", 19);
+            return _r;
+        }}
+        memcpy(_port, _rest + _colon + 1, (size_t)_plen);
+        _port[_plen] = '\0';
+    }} else if (_is_tls) {{
+        memcpy(_port, "443", 4);
+    }} else {{
+        memcpy(_port, "80", 3);
+    }}
+    int64_t _path_len = _rlen - _slash;
+    char* _path = (char*)malloc((size_t)(_path_len > 0 ? _path_len : 1) + 1);
+    if (!_path) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_path_len > 0) {{
+        memcpy(_path, _rest + _slash, (size_t)_path_len);
+        _path[_path_len] = '\0';
+    }} else {{
+        _path[0] = '/';
+        _path[1] = '\0';
+        _path_len = 1;
+    }}
+    char* _host_hdr = (char*)malloc((size_t)_hostport_len + 1);
+    if (!_host_hdr) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_host_hdr, _rest, (size_t)_hostport_len);
+    _host_hdr[_hostport_len] = '\0';
+
+    struct addrinfo _hints;
+    memset(&_hints, 0, sizeof(_hints));
+    _hints.ai_family = AF_UNSPEC;
+    _hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* _res = NULL;
+    if (getaddrinfo(_host, _port, &_hints, &_res) != 0) {{
+        free(_host);
+        free(_path);
+        free(_host_hdr);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("DNS resolution failed", 21);
+        return _r;
+    }}
+    int _fd = -1;
+    for (struct addrinfo* _p = _res; _p != NULL; _p = _p->ai_next) {{
+        _fd = socket(_p->ai_family, _p->ai_socktype, _p->ai_protocol);
+        if (_fd < 0) continue;
+        if (connect(_fd, _p->ai_addr, _p->ai_addrlen) == 0) break;
+        close(_fd);
+        _fd = -1;
+    }}
+    freeaddrinfo(_res);
+    if (_fd < 0) {{
+        free(_host);
+        free(_path);
+        free(_host_hdr);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP connection failed", 21);
+        return _r;
+    }}
+
+    SSL_CTX* _ssl_ctx = NULL;
+    SSL* _ssl = NULL;
+    if (_is_tls) {{
+        _ssl_ctx = SSL_CTX_new(TLS_client_method());
+        if (!_ssl_ctx) {{
+            free(_host);
+            free(_path);
+            free(_host_hdr);
+            close(_fd);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("SSL_CTX_new failed", 18);
+            return _r;
+        }}
+        SSL_CTX_set_default_verify_paths(_ssl_ctx);
+        _ssl = SSL_new(_ssl_ctx);
+        if (!_ssl) {{
+            SSL_CTX_free(_ssl_ctx);
+            free(_host);
+            free(_path);
+            free(_host_hdr);
+            close(_fd);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("SSL_new failed", 14);
+            return _r;
+        }}
+        SSL_set_tlsext_host_name(_ssl, _host);
+        SSL_set_fd(_ssl, _fd);
+        if (SSL_connect(_ssl) <= 0) {{
+            SSL_free(_ssl);
+            SSL_CTX_free(_ssl_ctx);
+            free(_host);
+            free(_path);
+            free(_host_hdr);
+            close(_fd);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("TLS handshake failed", 20);
+            return _r;
+        }}
+    }}
+    free(_host);
+
+    size_t _hdr_cap = (size_t)_path_len + (size_t)_hostport_len + 256;
+    char* _hdr = (char*)malloc(_hdr_cap);
+    if (!_hdr) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    int _hlen = 0;
+    if (_is_post) {{
+        _hlen = snprintf(_hdr, _hdr_cap,
+            "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+            _path, _host_hdr, (long long)_body.len);
+    }} else {{
+        _hlen = snprintf(_hdr, _hdr_cap,
+            "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+            _path, _host_hdr);
+    }}
+    free(_path);
+    free(_host_hdr);
+
+    size_t _sent = 0;
+    while (_sent < (size_t)_hlen) {{
+        ssize_t _w = _is_tls
+            ? (ssize_t)SSL_write(_ssl, _hdr + _sent, (int)((size_t)_hlen - _sent))
+            : send(_fd, _hdr + _sent, (size_t)_hlen - _sent, 0);
+        if (_w <= 0) {{
+            free(_hdr);
+            if (_ssl) {{ SSL_shutdown(_ssl); SSL_free(_ssl); }}
+            if (_ssl_ctx) SSL_CTX_free(_ssl_ctx);
+            close(_fd);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("HTTP send failed", 16);
+            return _r;
+        }}
+        _sent += (size_t)_w;
+    }}
+    free(_hdr);
+
+    if (_is_post && _body.len > 0) {{
+        size_t _bsent = 0;
+        while (_bsent < (size_t)_body.len) {{
+            ssize_t _w = _is_tls
+                ? (ssize_t)SSL_write(_ssl, _body.data + _bsent, (int)((size_t)_body.len - _bsent))
+                : send(_fd, _body.data + _bsent, (size_t)_body.len - _bsent, 0);
+            if (_w <= 0) {{
+                if (_ssl) {{ SSL_shutdown(_ssl); SSL_free(_ssl); }}
+                if (_ssl_ctx) SSL_CTX_free(_ssl_ctx);
+                close(_fd);
+                _r.is_err = true;
+                _r.val.err = mn_str_lit("HTTP body send failed", 21);
+                return _r;
+            }}
+            _bsent += (size_t)_w;
+        }}
+    }}
+
+    size_t _rcap = 4096;
+    size_t _rlen_total = 0;
+    char* _rbuf = (char*)malloc(_rcap);
+    if (!_rbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    for (;;) {{
+        if (_rlen_total + 1024 >= _rcap) {{
+            _rcap *= 2;
+            char* _nrbuf = (char*)realloc(_rbuf, _rcap);
+            if (!_nrbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+            _rbuf = _nrbuf;
+        }}
+        ssize_t _nr = _is_tls
+            ? (ssize_t)SSL_read(_ssl, _rbuf + _rlen_total, (int)(_rcap - _rlen_total - 1))
+            : recv(_fd, _rbuf + _rlen_total, _rcap - _rlen_total - 1, 0);
+        if (_nr < 0) {{
+            if (_is_tls) {{
+                int _ssl_err = SSL_get_error(_ssl, (int)_nr);
+                if (_ssl_err == SSL_ERROR_ZERO_RETURN) break;
+            }}
+            free(_rbuf);
+            if (_ssl) {{ SSL_shutdown(_ssl); SSL_free(_ssl); }}
+            if (_ssl_ctx) SSL_CTX_free(_ssl_ctx);
+            close(_fd);
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("HTTP recv failed", 16);
+            return _r;
+        }}
+        if (_nr == 0) break;
+        _rlen_total += (size_t)_nr;
+    }}
+    if (_ssl) {{ SSL_shutdown(_ssl); SSL_free(_ssl); }}
+    if (_ssl_ctx) SSL_CTX_free(_ssl_ctx);
+    close(_fd);
+    _rbuf[_rlen_total] = '\0';
+
+    size_t _body_off = 0;
+    bool _found_sep = false;
+    for (size_t _i = 0; _i + 3 < _rlen_total; _i++) {{
+        if (_rbuf[_i] == '\r' && _rbuf[_i+1] == '\n' && _rbuf[_i+2] == '\r' && _rbuf[_i+3] == '\n') {{
+            _body_off = _i + 4;
+            _found_sep = true;
+            break;
+        }}
+    }}
+    if (!_found_sep) {{
+        for (size_t _i = 0; _i + 1 < _rlen_total; _i++) {{
+            if (_rbuf[_i] == '\n' && _rbuf[_i+1] == '\n') {{
+                _body_off = _i + 2;
+                _found_sep = true;
+                break;
+            }}
+        }}
+    }}
+    MnStr _out = _found_sep
+        ? mn_str_new_copy(_rbuf + _body_off, (int64_t)(_rlen_total - _body_off))
+        : mn_str_new_copy(_rbuf, (int64_t)_rlen_total);
+    free(_rbuf);
+    _r.is_err = false;
+    _r.val.ok = _out;
+    return _r;
+}}
+
+static inline MnRes_MnStr_MnStr mn_net_http_get(MnCtx* _ctx, MnStr _url) {{
+    return _mn_net_http_request(_ctx, _url, false, mn_str_lit("", 0));
+}}
+
+static inline MnRes_MnStr_MnStr mn_net_http_post(MnCtx* _ctx, MnStr _url, MnStr _body) {{
+    return _mn_net_http_request(_ctx, _url, true, _body);
+}}
+"#
+            );
+            return;
+        }
+
         let _ = writeln!(
             self.out,
             r#"static inline MnRes_MnStr_MnStr _mn_net_http_request(MnCtx* _ctx, MnStr _url, bool _is_post, MnStr _body) {{
@@ -3603,6 +4229,459 @@ static inline MnRes_MnStr_MnStr mn_net_http_get(MnCtx* _ctx, MnStr _url) {{
 
 static inline MnRes_MnStr_MnStr mn_net_http_post(MnCtx* _ctx, MnStr _url, MnStr _body) {{
     return _mn_net_http_request(_ctx, _url, true, _body);
+}}
+"#
+        );
+    }
+
+    fn emit_http_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnS_HttpRes mn_http_ok(MnStr _body) {{
+    MnS_HttpRes _r = {{0}};
+    _r.mn_f_status = 200;
+    _r.mn_f_body = mn_retain_MnStr(_body);
+    _r.mn_f_content_type = mn_str_lit("text/plain; charset=utf-8", 25);
+    return _r;
+}}
+
+static inline MnS_HttpRes mn_http_json(MnStr _body) {{
+    MnS_HttpRes _r = {{0}};
+    _r.mn_f_status = 200;
+    _r.mn_f_body = mn_retain_MnStr(_body);
+    _r.mn_f_content_type = mn_str_lit("application/json", 16);
+    return _r;
+}}
+
+static inline MnS_HttpRes mn_http_status(int64_t _code, MnStr _body) {{
+    MnS_HttpRes _r = {{0}};
+    _r.mn_f_status = _code;
+    _r.mn_f_body = mn_retain_MnStr(_body);
+    _r.mn_f_content_type = mn_str_lit("text/plain; charset=utf-8", 25);
+    return _r;
+}}
+"#
+        );
+
+        if !self.has_http_server {
+            return;
+        }
+
+        let handler_c = self.c_type(&Type::Fn {
+            params: vec![Type::Struct("HttpReq".into())],
+            ret: Box::new(Type::Struct("HttpRes".into())),
+        });
+
+        let _ = writeln!(
+            self.out,
+            r#"static inline int _mn_ascii_strncasecmp(const char* _a, const char* _b, size_t _n) {{
+    for (size_t _i = 0; _i < _n; _i++) {{
+        unsigned char _ca = (unsigned char)_a[_i];
+        unsigned char _cb = (unsigned char)_b[_i];
+        if (_ca >= 'A' && _ca <= 'Z') _ca = (unsigned char)(_ca + ('a' - 'A'));
+        if (_cb >= 'A' && _cb <= 'Z') _cb = (unsigned char)(_cb + ('a' - 'A'));
+        if (_ca != _cb) return (int)_ca - (int)_cb;
+    }}
+    return 0;
+}}
+
+static inline MnRes_uint8_t_MnStr mn_http_serve_n(MnCtx* _ctx, int64_t _port, int64_t _max_reqs, {handler_c} _handler) {{
+    (void)_ctx;
+    MnRes_uint8_t_MnStr _ret = {{0}};
+    if (_port < 0 || _port > 65535) {{
+        _ret.is_err = true;
+        _ret.val.err = mn_str_lit("invalid HTTP port", 17);
+        return _ret;
+    }}
+    int _srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (_srv < 0) {{
+        _ret.is_err = true;
+        _ret.val.err = mn_str_lit("socket failed", 13);
+        return _ret;
+    }}
+    int _opt = 1;
+    setsockopt(_srv, SOL_SOCKET, SO_REUSEADDR, &_opt, sizeof(_opt));
+
+    struct sockaddr_in _addr;
+    memset(&_addr, 0, sizeof(_addr));
+    _addr.sin_family = AF_INET;
+    _addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    _addr.sin_port = htons((uint16_t)_port);
+    if (bind(_srv, (struct sockaddr*)&_addr, sizeof(_addr)) < 0) {{
+        close(_srv);
+        _ret.is_err = true;
+        _ret.val.err = mn_str_lit("bind failed", 11);
+        return _ret;
+    }}
+    if (listen(_srv, 128) < 0) {{
+        close(_srv);
+        _ret.is_err = true;
+        _ret.val.err = mn_str_lit("listen failed", 13);
+        return _ret;
+    }}
+
+    int64_t _handled = 0;
+    while (_max_reqs < 0 || _handled < _max_reqs) {{
+        int _cli = accept(_srv, NULL, NULL);
+        if (_cli < 0) {{
+            if (errno == EINTR) continue;
+            break;
+        }}
+        size_t _rcap = 4096;
+        size_t _rlen = 0;
+        char* _rbuf = (char*)malloc(_rcap);
+        if (!_rbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        size_t _hdr_end = 0;
+        bool _got_hdr = false;
+        while (!_got_hdr) {{
+            if (_rlen + 1024 >= _rcap) {{
+                _rcap *= 2;
+                char* _nrbuf = (char*)realloc(_rbuf, _rcap);
+                if (!_nrbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _rbuf = _nrbuf;
+            }}
+            ssize_t _nr = recv(_cli, _rbuf + _rlen, _rcap - _rlen - 1, 0);
+            if (_nr <= 0) break;
+            _rlen += (size_t)_nr;
+            for (size_t _i = 0; _i + 3 < _rlen; _i++) {{
+                if (_rbuf[_i] == '\r' && _rbuf[_i+1] == '\n' && _rbuf[_i+2] == '\r' && _rbuf[_i+3] == '\n') {{
+                    _hdr_end = _i + 4;
+                    _got_hdr = true;
+                    break;
+                }}
+            }}
+            if (!_got_hdr) {{
+                for (size_t _i = 0; _i + 1 < _rlen; _i++) {{
+                    if (_rbuf[_i] == '\n' && _rbuf[_i+1] == '\n') {{
+                        _hdr_end = _i + 2;
+                        _got_hdr = true;
+                        break;
+                    }}
+                }}
+            }}
+        }}
+        if (!_got_hdr) _hdr_end = _rlen;
+
+        size_t _content_len = 0;
+        {{
+            size_t _pos = 0;
+            while (_pos < _hdr_end && _rbuf[_pos] != '\n') _pos++;
+            if (_pos < _hdr_end) _pos++;
+            while (_pos < _hdr_end) {{
+                size_t _lend = _pos;
+                while (_lend < _hdr_end && _rbuf[_lend] != '\n') _lend++;
+                if (_lend - _pos >= 15 && _mn_ascii_strncasecmp(_rbuf + _pos, "Content-Length:", 15) == 0) {{
+                    const char* _vp = _rbuf + _pos + 15;
+                    while (_vp < _rbuf + _lend && (*_vp == ' ' || *_vp == '\t')) _vp++;
+                    long long _cl = strtoll(_vp, NULL, 10);
+                    if (_cl > 0) _content_len = (size_t)_cl;
+                }}
+                _pos = (_lend < _hdr_end) ? (_lend + 1) : _hdr_end;
+            }}
+        }}
+
+        while (_rlen < _hdr_end + _content_len) {{
+            if (_rlen + 1024 >= _rcap) {{
+                _rcap *= 2;
+                char* _nrbuf = (char*)realloc(_rbuf, _rcap);
+                if (!_nrbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _rbuf = _nrbuf;
+            }}
+            ssize_t _nr = recv(_cli, _rbuf + _rlen, _rcap - _rlen - 1, 0);
+            if (_nr <= 0) break;
+            _rlen += (size_t)_nr;
+        }}
+        _rbuf[_rlen] = '\0';
+
+        MnStr _method = mn_str_lit("", 0);
+        MnStr _path = mn_str_lit("/", 1);
+        MnMap_MnStr_MnStr _headers = mn_map_MnStr_MnStr_new();
+
+        size_t _line0_end = 0;
+        while (_line0_end < _hdr_end && _rbuf[_line0_end] != '\n') _line0_end++;
+        size_t _line0_clean = _line0_end;
+        if (_line0_clean > 0 && _rbuf[_line0_clean - 1] == '\r') _line0_clean--;
+
+        size_t _sp1 = 0;
+        while (_sp1 < _line0_clean && _rbuf[_sp1] != ' ') _sp1++;
+        if (_sp1 > 0) {{
+            _method = mn_str_new_copy(_rbuf, (int64_t)_sp1);
+        }}
+        if (_sp1 < _line0_clean) {{
+            size_t _pstart = _sp1 + 1;
+            while (_pstart < _line0_clean && _rbuf[_pstart] == ' ') _pstart++;
+            size_t _sp2 = _pstart;
+            while (_sp2 < _line0_clean && _rbuf[_sp2] != ' ') _sp2++;
+            if (_sp2 > _pstart) {{
+                _path = mn_str_new_copy(_rbuf + _pstart, (int64_t)(_sp2 - _pstart));
+            }}
+        }}
+
+        size_t _hpos = (_line0_end < _hdr_end) ? (_line0_end + 1) : _hdr_end;
+        while (_hpos < _hdr_end) {{
+            size_t _hend = _hpos;
+            while (_hend < _hdr_end && _rbuf[_hend] != '\n') _hend++;
+            size_t _hclean = _hend;
+            if (_hclean > _hpos && _rbuf[_hclean - 1] == '\r') _hclean--;
+            if (_hclean > _hpos) {{
+                size_t _colon = _hpos;
+                while (_colon < _hclean && _rbuf[_colon] != ':') _colon++;
+                if (_colon < _hclean) {{
+                    size_t _ks = _hpos;
+                    size_t _ke = _colon;
+                    while (_ke > _ks && (_rbuf[_ke - 1] == ' ' || _rbuf[_ke - 1] == '\t')) _ke--;
+                    size_t _vs = _colon + 1;
+                    while (_vs < _hclean && (_rbuf[_vs] == ' ' || _rbuf[_vs] == '\t')) _vs++;
+                    size_t _ve = _hclean;
+                    while (_ve > _vs && (_rbuf[_ve - 1] == ' ' || _rbuf[_ve - 1] == '\t')) _ve--;
+                    MnStr _hk = mn_str_new_copy(_rbuf + _ks, (int64_t)(_ke - _ks));
+                    MnStr _hv = mn_str_new_copy(_rbuf + _vs, (int64_t)(_ve - _vs));
+                    mn_map_MnStr_MnStr_set(&_headers, _hk, _hv);
+                    mn_drop_MnStr(_hk);
+                    mn_drop_MnStr(_hv);
+                }}
+            }}
+            _hpos = (_hend < _hdr_end) ? (_hend + 1) : _hdr_end;
+        }}
+
+        size_t _avail_body = (_rlen > _hdr_end) ? (_rlen - _hdr_end) : 0;
+        if (_content_len > 0 && _avail_body > _content_len) _avail_body = _content_len;
+        MnStr _req_body = (_avail_body > 0)
+            ? mn_str_new_copy(_rbuf + _hdr_end, (int64_t)_avail_body)
+            : mn_str_lit("", 0);
+        free(_rbuf);
+
+        MnS_HttpReq _req = {{0}};
+        _req.mn_f_method = _method;
+        _req.mn_f_path = _path;
+        _req.mn_f_body = _req_body;
+        _req.mn_f_headers = _headers;
+
+        MnS_HttpRes _res = _handler.fn(_handler.env, _req);
+        mn_drop_MnS_HttpReq(_req);
+
+        const char* _reason = "OK";
+        switch (_res.mn_f_status) {{
+            case 200: _reason = "OK"; break;
+            case 201: _reason = "Created"; break;
+            case 204: _reason = "No Content"; break;
+            case 400: _reason = "Bad Request"; break;
+            case 401: _reason = "Unauthorized"; break;
+            case 403: _reason = "Forbidden"; break;
+            case 404: _reason = "Not Found"; break;
+            case 500: _reason = "Internal Server Error"; break;
+            default: break;
+        }}
+        const char* _ct_ptr = (_res.mn_f_content_type.len > 0 && _res.mn_f_content_type.data != NULL)
+            ? _res.mn_f_content_type.data
+            : "text/plain; charset=utf-8";
+        int _ct_len = (_res.mn_f_content_type.len > 0 && _res.mn_f_content_type.data != NULL)
+            ? (int)_res.mn_f_content_type.len
+            : 25;
+
+        size_t _rhdr_cap = (size_t)_ct_len + 256;
+        char* _rhdr = (char*)malloc(_rhdr_cap);
+        if (!_rhdr) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        int _rhdr_len = snprintf(_rhdr, _rhdr_cap,
+            "HTTP/1.1 %lld %s\r\nContent-Type: %.*s\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+            (long long)_res.mn_f_status, _reason, _ct_len, _ct_ptr, (long long)_res.mn_f_body.len);
+
+        size_t _wsent = 0;
+        while (_wsent < (size_t)_rhdr_len) {{
+            ssize_t _w = send(_cli, _rhdr + _wsent, (size_t)_rhdr_len - _wsent, 0);
+            if (_w <= 0) break;
+            _wsent += (size_t)_w;
+        }}
+        free(_rhdr);
+
+        if (_res.mn_f_body.len > 0 && _res.mn_f_body.data != NULL) {{
+            size_t _bsent = 0;
+            while (_bsent < (size_t)_res.mn_f_body.len) {{
+                ssize_t _w = send(_cli, _res.mn_f_body.data + _bsent, (size_t)_res.mn_f_body.len - _bsent, 0);
+                if (_w <= 0) break;
+                _bsent += (size_t)_w;
+            }}
+        }}
+        mn_drop_MnS_HttpRes(_res);
+        close(_cli);
+        _handled++;
+    }}
+
+    close(_srv);
+    _ret.is_err = false;
+    _ret.val.ok = 0;
+    return _ret;
+}}
+
+static inline MnRes_uint8_t_MnStr mn_http_serve(MnCtx* _ctx, int64_t _port, {handler_c} _handler) {{
+    return mn_http_serve_n(_ctx, _port, -1, _handler);
+}}
+"#
+        );
+    }
+
+    fn emit_sqlite_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnRes_MnDbConn_MnStr mn_db_open(MnCtx* _ctx, MnStr _path) {{
+    (void)_ctx;
+    MnRes_MnDbConn_MnStr _r = {{0}};
+    char* _pbuf = (char*)malloc((size_t)_path.len + 1);
+    if (!_pbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_path.len > 0 && _path.data != NULL) memcpy(_pbuf, _path.data, (size_t)_path.len);
+    _pbuf[_path.len] = '\0';
+    sqlite3* _db = NULL;
+    int _rc = sqlite3_open(_pbuf, &_db);
+    free(_pbuf);
+    if (_rc != SQLITE_OK) {{
+        const char* _msg = _db ? sqlite3_errmsg(_db) : "sqlite3_open failed";
+        MnStr _emsg = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_open failed", 19);
+        if (_db) sqlite3_close(_db);
+        _r.is_err = true;
+        _r.val.err = _emsg;
+        return _r;
+    }}
+    _MnDbCore* _core = (_MnDbCore*)calloc(1, sizeof(_MnDbCore));
+    if (!_core) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _core->refs = 1;
+    _core->db = _db;
+    MnDbConn _conn = {{ _core }};
+    _r.is_err = false;
+    _r.val.ok = _conn;
+    return _r;
+}}
+
+static inline MnRes_MnDbConn_MnStr mn_db_memory(MnCtx* _ctx) {{
+    return mn_db_open(_ctx, mn_str_lit(":memory:", 8));
+}}
+
+static inline uint8_t mn_db_close(MnCtx* _ctx, MnDbConn _conn) {{
+    (void)_ctx;
+    if (_conn.core != NULL && _conn.core->db != NULL) {{
+        sqlite3_close(_conn.core->db);
+        _conn.core->db = NULL;
+    }}
+    return 0;
+}}
+
+static inline MnRes_int64_t_MnStr mn_db_exec(MnCtx* _ctx, MnDbConn _conn, MnStr _sql, MnList_MnStr _params) {{
+    (void)_ctx;
+    MnRes_int64_t_MnStr _r = {{0}};
+    if (_conn.core == NULL || _conn.core->db == NULL) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("database connection closed", 26);
+        return _r;
+    }}
+    char* _sbuf = (char*)malloc((size_t)_sql.len + 1);
+    if (!_sbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_sql.len > 0 && _sql.data != NULL) memcpy(_sbuf, _sql.data, (size_t)_sql.len);
+    _sbuf[_sql.len] = '\0';
+    sqlite3_stmt* _stmt = NULL;
+    int _rc = sqlite3_prepare_v2(_conn.core->db, _sbuf, (int)_sql.len, &_stmt, NULL);
+    free(_sbuf);
+    if (_rc != SQLITE_OK) {{
+        const char* _msg = sqlite3_errmsg(_conn.core->db);
+        _r.is_err = true;
+        _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_prepare_v2 failed", 25);
+        if (_stmt) sqlite3_finalize(_stmt);
+        return _r;
+    }}
+    if (_stmt != NULL) {{
+        for (int64_t _i = 0; _i < _params.len; _i++) {{
+            MnStr _p = _params.data[_i];
+            const char* _pdata = (_p.data != NULL) ? _p.data : "";
+            int _brc = sqlite3_bind_text(_stmt, (int)(_i + 1), _pdata, (int)_p.len, SQLITE_TRANSIENT);
+            if (_brc != SQLITE_OK) {{
+                const char* _msg = sqlite3_errmsg(_conn.core->db);
+                _r.is_err = true;
+                _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_bind_text failed", 24);
+                sqlite3_finalize(_stmt);
+                return _r;
+            }}
+        }}
+        int _src = SQLITE_DONE;
+        while ((_src = sqlite3_step(_stmt)) == SQLITE_ROW) {{}}
+        if (_src != SQLITE_DONE) {{
+            const char* _msg = sqlite3_errmsg(_conn.core->db);
+            _r.is_err = true;
+            _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_step failed", 19);
+            sqlite3_finalize(_stmt);
+            return _r;
+        }}
+        sqlite3_finalize(_stmt);
+    }}
+    _r.is_err = false;
+    _r.val.ok = (int64_t)sqlite3_changes(_conn.core->db);
+    return _r;
+}}
+
+static inline MnRes_MnList_MnMap_MnStr_MnStr_MnStr mn_db_query(MnCtx* _ctx, MnDbConn _conn, MnStr _sql, MnList_MnStr _params) {{
+    (void)_ctx;
+    MnRes_MnList_MnMap_MnStr_MnStr_MnStr _r = {{0}};
+    if (_conn.core == NULL || _conn.core->db == NULL) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("database connection closed", 26);
+        return _r;
+    }}
+    char* _sbuf = (char*)malloc((size_t)_sql.len + 1);
+    if (!_sbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_sql.len > 0 && _sql.data != NULL) memcpy(_sbuf, _sql.data, (size_t)_sql.len);
+    _sbuf[_sql.len] = '\0';
+    sqlite3_stmt* _stmt = NULL;
+    int _rc = sqlite3_prepare_v2(_conn.core->db, _sbuf, (int)_sql.len, &_stmt, NULL);
+    free(_sbuf);
+    if (_rc != SQLITE_OK) {{
+        const char* _msg = sqlite3_errmsg(_conn.core->db);
+        _r.is_err = true;
+        _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_prepare_v2 failed", 25);
+        if (_stmt) sqlite3_finalize(_stmt);
+        return _r;
+    }}
+    MnList_MnMap_MnStr_MnStr _rows = mn_list_MnMap_MnStr_MnStr_new();
+    if (_stmt != NULL) {{
+        for (int64_t _i = 0; _i < _params.len; _i++) {{
+            MnStr _p = _params.data[_i];
+            const char* _pdata = (_p.data != NULL) ? _p.data : "";
+            int _brc = sqlite3_bind_text(_stmt, (int)(_i + 1), _pdata, (int)_p.len, SQLITE_TRANSIENT);
+            if (_brc != SQLITE_OK) {{
+                const char* _msg = sqlite3_errmsg(_conn.core->db);
+                _r.is_err = true;
+                _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_bind_text failed", 24);
+                sqlite3_finalize(_stmt);
+                mn_drop_MnList_MnMap_MnStr_MnStr(_rows);
+                return _r;
+            }}
+        }}
+        int _ncols = sqlite3_column_count(_stmt);
+        int _src = SQLITE_DONE;
+        while ((_src = sqlite3_step(_stmt)) == SQLITE_ROW) {{
+            MnMap_MnStr_MnStr _row = mn_map_MnStr_MnStr_new();
+            for (int _c = 0; _c < _ncols; _c++) {{
+                const char* _cname = sqlite3_column_name(_stmt, _c);
+                MnStr _k = _cname ? mn_str_new_copy(_cname, (int64_t)strlen(_cname)) : mn_str_lit("", 0);
+                const unsigned char* _txt = sqlite3_column_text(_stmt, _c);
+                int _tlen = sqlite3_column_bytes(_stmt, _c);
+                MnStr _v = (_txt != NULL) ? mn_str_new_copy((const char*)_txt, (int64_t)_tlen) : mn_str_lit("", 0);
+                mn_map_MnStr_MnStr_set(&_row, _k, _v);
+                mn_drop_MnStr(_k);
+                mn_drop_MnStr(_v);
+            }}
+            mn_list_MnMap_MnStr_MnStr_push(&_rows, _row);
+            mn_drop_MnMap_MnStr_MnStr(_row);
+        }}
+        if (_src != SQLITE_DONE) {{
+            const char* _msg = sqlite3_errmsg(_conn.core->db);
+            _r.is_err = true;
+            _r.val.err = _msg ? mn_str_new_copy(_msg, (int64_t)strlen(_msg)) : mn_str_lit("sqlite3_step failed", 19);
+            sqlite3_finalize(_stmt);
+            mn_drop_MnList_MnMap_MnStr_MnStr(_rows);
+            return _r;
+        }}
+        sqlite3_finalize(_stmt);
+    }}
+    _r.is_err = false;
+    _r.val.ok = _rows;
+    return _r;
 }}
 "#
         );
@@ -4520,7 +5599,130 @@ static inline bool _mn_j_skip_value(_MnJCur* _c, MnStr* _err) {
         format!("{} {}({})", ret_c, c_name, param_str)
     }
 
+    fn c_extern_abi_type(&self, ty: &Type, is_ret: bool) -> String {
+        match self.canonical_type(ty) {
+            Type::Str => "const char*".to_string(),
+            Type::Int => "int64_t".to_string(),
+            Type::Int32 => "int32_t".to_string(),
+            Type::Byte => "uint8_t".to_string(),
+            Type::Float => "double".to_string(),
+            Type::Bool => "bool".to_string(),
+            Type::Unit | Type::Unknown => {
+                if is_ret {
+                    "void".to_string()
+                } else {
+                    "uint8_t".to_string()
+                }
+            }
+            other => self.c_type(&other),
+        }
+    }
+
+    fn emit_extern_fn_decls(&mut self) {
+        let externs = self.collect_extern_sigs();
+        if externs.is_empty() {
+            return;
+        }
+        let mut emitted_c_syms = HashSet::new();
+        for esig in &externs {
+            if emitted_c_syms.insert(esig.c_name.clone()) {
+                let abi_ret = self.c_extern_abi_type(&esig.ret, true);
+                let abi_params: Vec<String> = if esig.params.is_empty() {
+                    vec!["void".to_string()]
+                } else {
+                    esig.params
+                        .iter()
+                        .map(|(_, pty)| self.c_extern_abi_type(pty, false))
+                        .collect()
+                };
+                let _ = writeln!(
+                    self.out,
+                    "extern {} {}({});",
+                    abi_ret,
+                    esig.c_name,
+                    abi_params.join(", ")
+                );
+            }
+        }
+        self.out.push('\n');
+
+        for esig in &externs {
+            let mn_name = format!("mn_extern_{}", sanitize_ident(&esig.name));
+            let mn_ret = self.c_type(&esig.ret);
+            let mn_params: Vec<String> = if esig.params.is_empty() {
+                vec!["void".to_string()]
+            } else {
+                esig.params
+                    .iter()
+                    .map(|(pn, pty)| format!("{} mn_v_{}", self.c_type(pty), sanitize_ident(pn)))
+                    .collect()
+            };
+            let _ = writeln!(
+                self.out,
+                "static inline {} {}({}) {{",
+                mn_ret,
+                mn_name,
+                mn_params.join(", ")
+            );
+            let mut str_bufs = Vec::new();
+            let mut call_args = Vec::new();
+            for (idx, (pn, pty)) in esig.params.iter().enumerate() {
+                let pvar = format!("mn_v_{}", sanitize_ident(pn));
+                if self.canonical_type(pty) == Type::Str {
+                    let buf_var = format!("_cstr_{}", idx);
+                    let _ = writeln!(
+                        self.out,
+                        "    char* {0} = (char*)malloc((size_t){1}.len + 1);\n    if (!{0}) {{ fprintf(stderr, \"out of memory\\n\"); exit(1); }}\n    if ({1}.len > 0 && {1}.data != NULL) memcpy({0}, {1}.data, (size_t){1}.len);\n    {0}[{1}.len] = '\\0';",
+                        buf_var, pvar
+                    );
+                    str_bufs.push(buf_var.clone());
+                    call_args.push(buf_var);
+                } else {
+                    call_args.push(pvar);
+                }
+            }
+            let ret_canon = self.canonical_type(&esig.ret);
+            if ret_canon == Type::Str {
+                let _ = writeln!(
+                    self.out,
+                    "    const char* _cret = {}({});",
+                    esig.c_name,
+                    call_args.join(", ")
+                );
+                let _ = writeln!(
+                    self.out,
+                    "    MnStr _mret = (_cret != NULL) ? mn_str_new_copy(_cret, (int64_t)strlen(_cret)) : mn_str_lit(\"\", 0);"
+                );
+                for b in &str_bufs {
+                    let _ = writeln!(self.out, "    free({});", b);
+                }
+                let _ = writeln!(self.out, "    return _mret;");
+            } else if ret_canon == Type::Unit || ret_canon == Type::Unknown {
+                let _ = writeln!(self.out, "    {}({});", esig.c_name, call_args.join(", "));
+                for b in &str_bufs {
+                    let _ = writeln!(self.out, "    free({});", b);
+                }
+                let _ = writeln!(self.out, "    return ((uint8_t)0);");
+            } else {
+                let abi_ret = self.c_extern_abi_type(&esig.ret, true);
+                let _ = writeln!(
+                    self.out,
+                    "    {} _cret = {}({});",
+                    abi_ret,
+                    esig.c_name,
+                    call_args.join(", ")
+                );
+                for b in &str_bufs {
+                    let _ = writeln!(self.out, "    free({});", b);
+                }
+                let _ = writeln!(self.out, "    return _cret;");
+            }
+            let _ = writeln!(self.out, "}}\n");
+        }
+    }
+
     fn emit_fn_forward_decls(&mut self) {
+        self.emit_extern_fn_decls();
         let mut decls = Vec::new();
         let items = self.checked.program.items.clone();
 
@@ -5389,6 +6591,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if name == "Byte" {
                         return Type::Byte;
                     }
+                    if let Some(esig) = self.cg.find_extern_fn(name) {
+                        return self.cg.canonical_type(&esig.ret);
+                    }
                     if let Some(sig) = self.cg.checked.functions.get(name) {
                         let gargs = self.generic_call_args(expr);
                         if !gargs.is_empty() && !sig.type_params.is_empty() {
@@ -5417,6 +6622,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             ("Env", "get") => return Type::Option(Box::new(Type::Str)),
                             ("Net", "http_get") | ("Net", "http_post") => {
                                 return Type::Result(Box::new(Type::Str), Box::new(Type::Str))
+                            }
+                            ("Http", "ok") | ("Http", "json") | ("Http", "status") => {
+                                return Type::Struct("HttpRes".into())
+                            }
+                            ("Http", "serve") | ("Http", "serve_n") => {
+                                return Type::Result(Box::new(Type::Unit), Box::new(Type::Str))
+                            }
+                            ("Db", "open") | ("Db", "memory") => {
+                                return Type::Result(Box::new(Type::DbConn), Box::new(Type::Str))
                             }
                             ("Json", "encode") => return Type::Str,
                             ("Json", "decode") => {
@@ -5462,11 +6676,85 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     let bty = self.expr_type(base);
-                    if let Type::Task(inner) = bty {
+                    if let Type::Task(ref inner) = bty {
                         if name == "join" {
-                            return self.cg.canonical_type(&inner);
+                            return self.cg.canonical_type(inner);
                         }
                     }
+                    if let Type::DbConn = bty {
+                        match name.as_str() {
+                            "exec" => {
+                                return Type::Result(Box::new(Type::Int), Box::new(Type::Str))
+                            }
+                            "query" => {
+                                return Type::Result(
+                                    Box::new(Type::List(Box::new(Type::Map(
+                                        Box::new(Type::Str),
+                                        Box::new(Type::Str),
+                                    )))),
+                                    Box::new(Type::Str),
+                                )
+                            }
+                            "close" => return Type::Unit,
+                            _ => {}
+                        }
+                    }
+                    if let Type::List(inner) = bty {
+                        match name.as_str() {
+                            "len" => return Type::Int,
+                            "get" => return Type::Option(inner),
+                            "push" | "each" => return Type::Unit,
+                            "filter" => return Type::List(inner),
+                            "any" | "all" => return Type::Bool,
+                            "map" => {
+                                if let ExprKind::Call { args, .. } = &expr.kind {
+                                    if let Some(arg0) = args.first() {
+                                        if let Type::Fn { ret, .. } = self.expr_type(arg0) {
+                                            return Type::List(ret);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if let Type::Map(k, v) = bty {
+                        match name.as_str() {
+                            "get" => return Type::Option(v),
+                            "has" | "remove" => return Type::Bool,
+                            "len" => return Type::Int,
+                            "keys" => return Type::List(k),
+                            "set" => return Type::Unit,
+                            _ => {}
+                        }
+                    } else if let Type::Set(_) = bty {
+                        match name.as_str() {
+                            "insert" | "has" | "remove" => return Type::Bool,
+                            "len" => return Type::Int,
+                            _ => {}
+                        }
+                    } else if let Type::Option(inner) = bty {
+                        match name.as_str() {
+                            "is_some" | "is_none" => return Type::Bool,
+                            "unwrap_or" => return self.cg.canonical_type(&inner),
+                            _ => {}
+                        }
+                    } else if let Type::Result(_, _) = bty {
+                        match name.as_str() {
+                            "is_ok" | "is_err" => return Type::Bool,
+                            _ => {}
+                        }
+                    } else if let Type::Str = bty {
+                        match name.as_str() {
+                            "len" => return Type::Int,
+                            "contains" | "starts_with" => return Type::Bool,
+                            "trim" | "concat" | "replace" => return Type::Str,
+                            "lines" | "split" => return Type::List(Box::new(Type::Str)),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Type::Fn { ret, .. } = self.expr_type(callee) {
+                    return self.cg.canonical_type(&ret);
                 }
                 Type::Unknown
             }
@@ -5543,6 +6831,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Type::Map(_, v) => Type::Option(v),
                 _ => Type::Unknown,
             },
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => {
+                let p_tys: Vec<Type> = params
+                    .iter()
+                    .map(|p| {
+                        p.ty.as_ref()
+                            .map(|te| self.cg.resolve_type_expr_with(te, &self.type_subst))
+                            .or_else(|| self.node_type(p.span))
+                            .unwrap_or(Type::Int)
+                    })
+                    .collect();
+                let ret_ty = ret_type
+                    .as_ref()
+                    .map(|te| self.cg.resolve_type_expr_with(te, &self.type_subst))
+                    .unwrap_or_else(|| self.expr_type(body));
+                self.cg.canonical_type(&Type::Fn {
+                    params: p_tys,
+                    ret: Box::new(ret_ty),
+                })
+            }
         }
     }
 
@@ -6020,6 +7331,41 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         ));
                         return tmp;
                     }
+                    Type::Fn { .. } => {
+                        if let Some(sig) = self.cg.checked.functions.get(name).cloned() {
+                            if sig.type_params.is_empty() && sig.err.is_none() && sig.uses.is_empty() {
+                                let fn_c = self.cg.c_type(&ty);
+                                let wrap_name = format!("_mn_fn_wrap_{}", sanitize_ident(name));
+                                if self.cg.wrapped_fn_values.insert(name.clone()) {
+                                    let ret_c = self.cg.c_type(&sig.ret);
+                                    let mut wparams = vec!["void* _raw_env".to_string()];
+                                    let mut call_args = Vec::new();
+                                    for (pn, pty) in &sig.params {
+                                        let spn = format!("mn_v_{}", sanitize_ident(pn));
+                                        wparams.push(format!("{} {}", self.cg.c_type(pty), spn));
+                                        call_args.push(spn);
+                                    }
+                                    let cname = self.cg.mono_fn_c_name(name, &[]);
+                                    let _ = writeln!(
+                                        self.cg.spawn_buf,
+                                        "static {} {}({}) {{\n    (void)_raw_env;\n    return {}({});\n}}\n",
+                                        ret_c,
+                                        wrap_name,
+                                        wparams.join(", "),
+                                        cname,
+                                        call_args.join(", ")
+                                    );
+                                }
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "{} {} = {{ {}, NULL, NULL, NULL }};",
+                                    fn_c, tmp, wrap_name
+                                ));
+                                self.register_temp(tmp.clone(), ty);
+                                return tmp;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 format!("mn_v_{}", sanitize_ident(name))
@@ -6436,6 +7782,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 res_tmp
             }
             ExprKind::Spawn { expr: inner } => self.emit_spawn(expr, inner),
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => self.emit_closure(expr, params, ret_type, body),
             ExprKind::Block(block) => {
                 let res_ty = self.expr_type(expr);
                 let res_c = self.cg.c_type(&res_ty);
@@ -6585,6 +7936,221 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             inner_id, task_var, core_var
         ));
         task_var
+    }
+
+    fn emit_closure(
+        &mut self,
+        expr: &Expr,
+        params: &[crate::ast::ClosureParam],
+        ret_type: &Option<TypeExpr>,
+        body: &Expr,
+    ) -> String {
+        let outer_ty = self.expr_type(expr);
+        let mut param_tys = Vec::with_capacity(params.len());
+        for (idx, p) in params.iter().enumerate() {
+            let pty = if let Some(te) = &p.ty {
+                self.cg
+                    .canonical_type(&self.cg.resolve_type_expr_with(te, &self.type_subst))
+            } else if let Type::Fn { params: fp, .. } = &outer_ty {
+                fp.get(idx)
+                    .map(|t| self.cg.canonical_type(t))
+                    .unwrap_or(Type::Int)
+            } else if let Some(nt) = self.node_type(p.span) {
+                self.cg.canonical_type(&nt)
+            } else {
+                Type::Int
+            };
+            param_tys.push(pty);
+        }
+        let ret_ty = if let Some(te) = ret_type {
+            self.cg
+                .canonical_type(&self.cg.resolve_type_expr_with(te, &self.type_subst))
+        } else if let Type::Fn { ret, .. } = &outer_ty {
+            self.cg.canonical_type(ret)
+        } else {
+            self.cg.canonical_type(&self.expr_type(body))
+        };
+        let fn_ty = Type::Fn {
+            params: param_tys.clone(),
+            ret: Box::new(ret_ty.clone()),
+        };
+
+        let raw_caps = self
+            .cg
+            .checked
+            .closure_captures
+            .get(&(expr.span.start, expr.span.end))
+            .cloned()
+            .unwrap_or_default();
+        let mut captures: Vec<(String, String, Type)> = Vec::new();
+        for (cap_name, cap_ty) in raw_caps {
+            if let Some((outer_c, local_ty)) = self.lookup_local(&cap_name) {
+                let resolved_cap_ty = if cap_ty == Type::Unknown {
+                    local_ty
+                } else {
+                    self.subst_type(&cap_ty)
+                };
+                let cty = self.cg.canonical_type(&resolved_cap_ty);
+                captures.push((cap_name, outer_c, cty));
+            }
+        }
+
+        let cap_ctx = self.has_ctx && expr_uses_ctx(body, self.cg.checked);
+        let has_env = !captures.is_empty() || cap_ctx;
+        let cid = self.cg.next_closure_id();
+        let env_struct = format!("_MnClosEnv_{}", cid);
+        let retain_fn = format!("_mn_clos_retain_{}", cid);
+        let drop_fn = format!("_mn_clos_drop_{}", cid);
+        let tramp_fn = format!("_mn_clos_fn_{}", cid);
+
+        let mut sdef = String::new();
+        if has_env {
+            let _ = writeln!(sdef, "typedef struct {{");
+            let _ = writeln!(sdef, "    _Atomic int64_t refs;");
+            if cap_ctx {
+                let _ = writeln!(sdef, "    MnCtx ctx;");
+            }
+            for (orig, _, cap_ty) in &captures {
+                let ct = self.cg.c_type(cap_ty);
+                let _ = writeln!(sdef, "    {} cap_{};", ct, sanitize_ident(orig));
+            }
+            let _ = writeln!(sdef, "}} {};\n", env_struct);
+
+            let _ = writeln!(sdef, "static void {}(void* _raw) {{", retain_fn);
+            let _ = writeln!(sdef, "    {}* _env = ({}*)_raw;", env_struct, env_struct);
+            let _ = writeln!(sdef, "    if (_env != NULL) {{");
+            let _ = writeln!(
+                sdef,
+                "        __atomic_add_fetch(&_env->refs, 1, __ATOMIC_RELAXED);"
+            );
+            let _ = writeln!(sdef, "    }}");
+            let _ = writeln!(sdef, "}}\n");
+
+            let _ = writeln!(sdef, "static void {}(void* _raw) {{", drop_fn);
+            let _ = writeln!(sdef, "    {}* _env = ({}*)_raw;", env_struct, env_struct);
+            let _ = writeln!(
+                sdef,
+                "    if (_env != NULL && __atomic_sub_fetch(&_env->refs, 1, __ATOMIC_ACQ_REL) == 0) {{"
+            );
+            if cap_ctx {
+                let _ = writeln!(sdef, "        _mn_ctx_cleanup(&_env->ctx);");
+            }
+            for (orig, _, cap_ty) in &captures {
+                if let Some(ds) = self
+                    .cg
+                    .drop_stmt(cap_ty, &format!("_env->cap_{}", sanitize_ident(orig)))
+                {
+                    let _ = writeln!(sdef, "        {}", ds);
+                }
+            }
+            let _ = writeln!(sdef, "        free(_env);");
+            let _ = writeln!(sdef, "    }}");
+            let _ = writeln!(sdef, "}}\n");
+        }
+
+        let ret_c = self.cg.c_type(&ret_ty);
+        let mut sig_params = vec!["void* _raw_env".to_string()];
+        for (p, pty) in params.iter().zip(param_tys.iter()) {
+            sig_params.push(format!("{} mn_v_{}", self.cg.c_type(pty), sanitize_ident(&p.name)));
+        }
+        let _ = writeln!(
+            sdef,
+            "static {} {}({}) {{",
+            ret_c,
+            tramp_fn,
+            sig_params.join(", ")
+        );
+        if has_env {
+            let _ = writeln!(sdef, "    {}* _cenv = ({}*)_raw_env;", env_struct, env_struct);
+            let _ = writeln!(sdef, "    (void)_cenv;");
+            if cap_ctx {
+                let _ = writeln!(sdef, "    MnCtx* _ctx = &_cenv->ctx;");
+                let _ = writeln!(sdef, "    (void)_ctx;");
+            }
+        } else {
+            let _ = writeln!(sdef, "    (void)_raw_env;");
+        }
+
+        let child_sig = FnSig {
+            name: format!("_closure_{}", cid),
+            type_params: Vec::new(),
+            self_mode: None,
+            params: params
+                .iter()
+                .zip(param_tys.iter())
+                .map(|(p, t)| (p.name.clone(), t.clone()))
+                .collect(),
+            ret: ret_ty.clone(),
+            err: None,
+            uses: BTreeSet::new(),
+        };
+        let mut child = FnEmitter::new(
+            self.cg,
+            child_sig,
+            cap_ctx,
+            Vec::new(),
+            self.type_subst.clone(),
+        );
+        for (orig, _, cap_ty) in &captures {
+            let cap_field = format!("_cenv->cap_{}", sanitize_ident(orig));
+            child.register_param(orig, cap_field, cap_ty.clone(), false);
+        }
+        for (p, pty) in params.iter().zip(param_tys.iter()) {
+            let p_c = format!("mn_v_{}", sanitize_ident(&p.name));
+            child.emit_line(&format!("(void){};", p_c));
+            child.register_param(&p.name, p_c, pty.clone(), false);
+        }
+        if let ExprKind::Block(b) = &body.kind {
+            child.emit_fn_body(b);
+        } else {
+            let wrapped = Block {
+                stmts: vec![Stmt::Expr(body.clone())],
+                span: body.span,
+            };
+            child.emit_fn_body(&wrapped);
+        }
+        sdef.push_str(&child.finish());
+        let _ = writeln!(sdef, "}}\n");
+        self.cg.spawn_buf.push_str(&sdef);
+
+        let fn_c_ty = self.cg.c_type(&fn_ty);
+        let tmp = self.fresh_tmp();
+        if has_env {
+            let env_var = self.fresh_tmp();
+            self.emit_line(&format!(
+                "{0}* {1} = ({0}*)calloc(1, sizeof({0}));",
+                env_struct, env_var
+            ));
+            self.emit_line(&format!(
+                "if (!{}) {{ fprintf(stderr, \"out of memory\\n\"); exit(1); }}",
+                env_var
+            ));
+            self.emit_line(&format!("{}->refs = 1;", env_var));
+            if cap_ctx {
+                self.emit_line(&format!("{}->ctx = *_ctx;", env_var));
+                self.emit_line(&format!("_mn_ctx_retain(&{}->ctx);", env_var));
+            }
+            for (orig, outer_c, cap_ty) in &captures {
+                let retained = self.cg.retain_expr(cap_ty, outer_c);
+                self.emit_line(&format!(
+                    "{}->cap_{} = {};",
+                    env_var,
+                    sanitize_ident(orig),
+                    retained
+                ));
+            }
+            self.emit_line(&format!(
+                "{} {} = {{ {}, {}, {}, {} }};",
+                fn_c_ty, tmp, tramp_fn, env_var, retain_fn, drop_fn
+            ));
+        } else {
+            self.emit_line(&format!(
+                "{} {} = {{ {}, NULL, NULL, NULL }};",
+                fn_c_ty, tmp, tramp_fn
+            ));
+        }
+        self.register_temp(tmp.clone(), fn_ty);
+        tmp
     }
 
     fn emit_cap_override(&mut self, ov: &CapOverride) {
@@ -6989,6 +8555,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 res
             }
             Type::Task(_) => "false".to_string(),
+            Type::DbConn => {
+                let ta = self.fresh_tmp();
+                let tb = self.fresh_tmp();
+                self.emit_line(&format!("MnDbConn {} = {};", ta, a));
+                self.emit_line(&format!("MnDbConn {} = {};", tb, b));
+                format!("({}.core == {}.core)", ta, tb)
+            }
+            Type::Fn { .. } => {
+                let ta = self.fresh_tmp();
+                let tb = self.fresh_tmp();
+                let ct = self.cg.c_type(&canon);
+                self.emit_line(&format!("{} {} = {};", ct, ta, a));
+                self.emit_line(&format!("{} {} = {};", ct, tb, b));
+                format!("({0}.fn == {1}.fn && {0}.env == {1}.env)", ta, tb)
+            }
             Type::Distinct(_) => unreachable!(),
         }
     }
@@ -7407,6 +8988,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    fn emit_fn_value_call(&mut self, fn_expr_c: &str, fn_ty: &Type, args: &[Expr]) -> String {
+        let Type::Fn { params, ret } = self.cg.canonical_type(fn_ty) else {
+            return "0".to_string();
+        };
+        let fn_c_ty = self.cg.c_type(&Type::Fn {
+            params: params.clone(),
+            ret: ret.clone(),
+        });
+        let ftmp = self.fresh_tmp();
+        self.emit_line(&format!("{} {} = {};", fn_c_ty, ftmp, fn_expr_c));
+
+        let mut call_args = vec![format!("{}.env", ftmp)];
+        for arg in args {
+            let ac = self.emit_expr(arg);
+            call_args.push(ac);
+        }
+
+        let ret_canon = self.cg.canonical_type(&ret);
+        let ret_c = self.cg.c_type(&ret_canon);
+        let call_str = format!("{}.fn({})", ftmp, call_args.join(", "));
+        if ret_canon == Type::Unit || ret_canon == Type::Unknown {
+            self.emit_line(&format!("(void)({});", call_str));
+            "((uint8_t)0)".to_string()
+        } else if self.cg.type_needs_drop(&ret_canon) {
+            let rtmp = self.fresh_tmp();
+            self.emit_line(&format!("{} {} = {};", ret_c, rtmp, call_str));
+            self.register_temp(rtmp.clone(), ret_canon);
+            rtmp
+        } else {
+            call_str
+        }
+    }
+
     fn emit_call(
         &mut self,
         call_expr: &Expr,
@@ -7416,6 +9030,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     ) -> String {
         match &callee.kind {
             ExprKind::Ident(name) => {
+                if let Some((cname, ty)) = self.lookup_local(name) {
+                    if matches!(self.cg.canonical_type(&ty), Type::Fn { .. }) {
+                        return self.emit_fn_value_call(&cname, &ty, args);
+                    }
+                }
                 if name == "assert" && args.len() == 1 {
                     let cond = self.emit_expr(&args[0]);
                     self.emit_line(&format!(
@@ -7488,6 +9107,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.register_temp(tmp.clone(), res_ty);
                     return tmp;
+                }
+                if let Some(esig) = self.cg.find_extern_fn(name) {
+                    let mut evaled = Vec::new();
+                    for a in args {
+                        evaled.push(self.emit_expr(a));
+                    }
+                    let call_c = format!(
+                        "mn_extern_{}({})",
+                        sanitize_ident(name),
+                        evaled.join(", ")
+                    );
+                    return self.wrap_call_result(call_c, &esig.ret, None);
                 }
                 if let Some(sig) = self.cg.checked.functions.get(name).cloned() {
                     let gargs = self.generic_call_args(call_expr);
@@ -7633,6 +9264,91 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.register_temp(
                                     tmp.clone(),
                                     Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Http", "ok") if args.len() == 1 => {
+                                let b = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnS_HttpRes {} = mn_http_ok({});",
+                                    tmp, b
+                                ));
+                                self.register_temp(tmp.clone(), Type::Struct("HttpRes".into()));
+                                return tmp;
+                            }
+                            ("Http", "json") if args.len() == 1 => {
+                                let b = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnS_HttpRes {} = mn_http_json({});",
+                                    tmp, b
+                                ));
+                                self.register_temp(tmp.clone(), Type::Struct("HttpRes".into()));
+                                return tmp;
+                            }
+                            ("Http", "status") if args.len() == 2 => {
+                                let code = self.emit_expr(&args[0]);
+                                let b = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnS_HttpRes {} = mn_http_status({}, {});",
+                                    tmp, code, b
+                                ));
+                                self.register_temp(tmp.clone(), Type::Struct("HttpRes".into()));
+                                return tmp;
+                            }
+                            ("Http", "serve") if args.len() == 2 => {
+                                let port = self.emit_expr(&args[0]);
+                                let handler = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_uint8_t_MnStr {} = mn_http_serve(_ctx, (int64_t)({}), {});",
+                                    tmp, port, handler
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Http", "serve_n") if args.len() == 3 => {
+                                let port = self.emit_expr(&args[0]);
+                                let max_reqs = self.emit_expr(&args[1]);
+                                let handler = self.emit_expr(&args[2]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_uint8_t_MnStr {} = mn_http_serve_n(_ctx, (int64_t)({}), {}, {});",
+                                    tmp, port, max_reqs, handler
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Db", "open") if args.len() == 1 => {
+                                let path = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnDbConn_MnStr {} = mn_db_open(_ctx, {});",
+                                    tmp, path
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::DbConn), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Db", "memory") if args.is_empty() => {
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnDbConn_MnStr {} = mn_db_memory(_ctx);",
+                                    tmp
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::DbConn), Box::new(Type::Str)),
                                 );
                                 return tmp;
                             }
@@ -8149,6 +9865,165 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 let l = self.emit_expr(base);
                                 return format!("mn_list_{}_len({})", inner_id, l);
                             }
+                            "map" if args.len() == 1 => {
+                                let u_ty = match self.expr_type(call_expr) {
+                                    Type::List(u) => self.cg.canonical_type(&u),
+                                    _ => match self.expr_type(&args[0]) {
+                                        Type::Fn { ret, .. } => self.cg.canonical_type(&ret),
+                                        _ => self
+                                            .generic_call_args(call_expr)
+                                            .into_iter()
+                                            .next()
+                                            .unwrap_or(Type::Int),
+                                    },
+                                };
+                                let u_id = self.cg.c_type_id(&u_ty);
+                                let u_c = self.cg.c_type(&u_ty);
+                                let f_ty = self.expr_type(&args[0]);
+                                let f_c_ty = self.cg.c_type(&f_ty);
+                                let l_c = self.emit_expr(base);
+                                let ltmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_{} {} = {};", inner_id, ltmp, l_c));
+                                let f_c = self.emit_expr(&args[0]);
+                                let ftmp = self.fresh_tmp();
+                                self.emit_line(&format!("{} {} = {};", f_c_ty, ftmp, f_c));
+                                let out = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnList_{} {} = mn_list_{}_new();",
+                                    u_id, out, u_id
+                                ));
+                                let idx = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "for (int64_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                    idx, ltmp
+                                ));
+                                self.indent += 1;
+                                let mapped = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "{} {} = {}.fn({}.env, {}.data[{}]);",
+                                    u_c, mapped, ftmp, ftmp, ltmp, idx
+                                ));
+                                self.emit_line(&format!(
+                                    "mn_list_{}_push(&{}, {});",
+                                    u_id, out, mapped
+                                ));
+                                if let Some(ds) = self.cg.drop_stmt(&u_ty, &mapped) {
+                                    self.emit_line(&ds);
+                                }
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                self.register_temp(out.clone(), Type::List(Box::new(u_ty)));
+                                return out;
+                            }
+                            "filter" if args.len() == 1 => {
+                                let f_ty = self.expr_type(&args[0]);
+                                let f_c_ty = self.cg.c_type(&f_ty);
+                                let l_c = self.emit_expr(base);
+                                let ltmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_{} {} = {};", inner_id, ltmp, l_c));
+                                let f_c = self.emit_expr(&args[0]);
+                                let ftmp = self.fresh_tmp();
+                                self.emit_line(&format!("{} {} = {};", f_c_ty, ftmp, f_c));
+                                let out = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnList_{} {} = mn_list_{}_new();",
+                                    inner_id, out, inner_id
+                                ));
+                                let idx = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "for (int64_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                    idx, ltmp
+                                ));
+                                self.indent += 1;
+                                self.emit_line(&format!(
+                                    "if ({}.fn({}.env, {}.data[{}])) {{",
+                                    ftmp, ftmp, ltmp, idx
+                                ));
+                                self.indent += 1;
+                                self.emit_line(&format!(
+                                    "mn_list_{}_push(&{}, {}.data[{}]);",
+                                    inner_id, out, ltmp, idx
+                                ));
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                self.register_temp(out.clone(), Type::List(inner.clone()));
+                                return out;
+                            }
+                            "any" if args.len() == 1 => {
+                                let f_ty = self.expr_type(&args[0]);
+                                let f_c_ty = self.cg.c_type(&f_ty);
+                                let l_c = self.emit_expr(base);
+                                let ltmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_{} {} = {};", inner_id, ltmp, l_c));
+                                let f_c = self.emit_expr(&args[0]);
+                                let ftmp = self.fresh_tmp();
+                                self.emit_line(&format!("{} {} = {};", f_c_ty, ftmp, f_c));
+                                let out = self.fresh_tmp();
+                                self.emit_line(&format!("bool {} = false;", out));
+                                let idx = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "for (int64_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                    idx, ltmp
+                                ));
+                                self.indent += 1;
+                                self.emit_line(&format!(
+                                    "if ({}.fn({}.env, {}.data[{}])) {{ {} = true; break; }}",
+                                    ftmp, ftmp, ltmp, idx, out
+                                ));
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                return out;
+                            }
+                            "all" if args.len() == 1 => {
+                                let f_ty = self.expr_type(&args[0]);
+                                let f_c_ty = self.cg.c_type(&f_ty);
+                                let l_c = self.emit_expr(base);
+                                let ltmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_{} {} = {};", inner_id, ltmp, l_c));
+                                let f_c = self.emit_expr(&args[0]);
+                                let ftmp = self.fresh_tmp();
+                                self.emit_line(&format!("{} {} = {};", f_c_ty, ftmp, f_c));
+                                let out = self.fresh_tmp();
+                                self.emit_line(&format!("bool {} = true;", out));
+                                let idx = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "for (int64_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                    idx, ltmp
+                                ));
+                                self.indent += 1;
+                                self.emit_line(&format!(
+                                    "if (!{}.fn({}.env, {}.data[{}])) {{ {} = false; break; }}",
+                                    ftmp, ftmp, ltmp, idx, out
+                                ));
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                return out;
+                            }
+                            "each" if args.len() == 1 => {
+                                let f_ty = self.expr_type(&args[0]);
+                                let f_c_ty = self.cg.c_type(&f_ty);
+                                let l_c = self.emit_expr(base);
+                                let ltmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_{} {} = {};", inner_id, ltmp, l_c));
+                                let f_c = self.emit_expr(&args[0]);
+                                let ftmp = self.fresh_tmp();
+                                self.emit_line(&format!("{} {} = {};", f_c_ty, ftmp, f_c));
+                                let idx = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "for (int64_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                    idx, ltmp
+                                ));
+                                self.indent += 1;
+                                self.emit_line(&format!(
+                                    "(void){}.fn({}.env, {}.data[{}]);",
+                                    ftmp, ftmp, ltmp, idx
+                                ));
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                return "((uint8_t)0)".to_string();
+                            }
                             _ => {}
                         }
                     }
@@ -8360,6 +10235,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         _ => {}
                     },
+                    Type::DbConn => match method.as_str() {
+                        "exec" if args.len() == 2 => {
+                            let c = self.emit_expr(base);
+                            let sql = self.emit_expr(&args[0]);
+                            let params = self.emit_expr(&args[1]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnRes_int64_t_MnStr {} = mn_db_exec(_ctx, {}, {}, {});",
+                                tmp, c, sql, params
+                            ));
+                            self.register_temp(
+                                tmp.clone(),
+                                Type::Result(Box::new(Type::Int), Box::new(Type::Str)),
+                            );
+                            return tmp;
+                        }
+                        "query" if args.len() == 2 => {
+                            let c = self.emit_expr(base);
+                            let sql = self.emit_expr(&args[0]);
+                            let params = self.emit_expr(&args[1]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnRes_MnList_MnMap_MnStr_MnStr_MnStr {} = mn_db_query(_ctx, {}, {}, {});",
+                                tmp, c, sql, params
+                            ));
+                            self.register_temp(
+                                tmp.clone(),
+                                Type::Result(
+                                    Box::new(Type::List(Box::new(Type::Map(
+                                        Box::new(Type::Str),
+                                        Box::new(Type::Str),
+                                    )))),
+                                    Box::new(Type::Str),
+                                ),
+                            );
+                            return tmp;
+                        }
+                        "close" if args.is_empty() => {
+                            let c = self.emit_expr(base);
+                            return format!("mn_db_close(_ctx, {})", c);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
 
@@ -8391,6 +10309,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
+                let callee_ty = self.expr_type(callee);
+                if matches!(self.cg.canonical_type(&callee_ty), Type::Fn { .. }) {
+                    let fn_c = self.emit_expr(callee);
+                    return self.emit_fn_value_call(&fn_c, &callee_ty, args);
+                }
+
                 // Generic fallback
                 let mut evaled = Vec::new();
                 for a in args {
@@ -8398,7 +10322,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 format!("mn_fn_{}({})", sanitize_ident(method), evaled.join(", "))
             }
-            _ => "0".to_string(),
+            _ => {
+                let callee_ty = self.expr_type(callee);
+                if matches!(self.cg.canonical_type(&callee_ty), Type::Fn { .. }) {
+                    let fn_c = self.emit_expr(callee);
+                    return self.emit_fn_value_call(&fn_c, &callee_ty, args);
+                }
+                "0".to_string()
+            }
         }
     }
 
@@ -8533,8 +10464,122 @@ fn collect_free_idents(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<St
         ExprKind::Scope { body } | ExprKind::Block(body) => {
             collect_free_idents_block(body, seen, out);
         }
+        ExprKind::Closure { params, body, .. } => {
+            let mut inner_seen = seen.clone();
+            for p in params {
+                inner_seen.insert(p.name.clone());
+            }
+            collect_free_idents(body, &mut inner_seen, out);
+        }
         _ => {}
     }
+}
+
+fn expr_uses_ctx(expr: &Expr, checked: &CheckedProgram) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            match &callee.kind {
+                ExprKind::Field { base, name } => {
+                    if let ExprKind::Ident(obj) = &base.kind {
+                        if matches!(
+                            obj.as_str(),
+                            "Io" | "Clock" | "Env" | "Rand" | "Fs" | "Net" | "Db"
+                        ) {
+                            return true;
+                        }
+                        if obj == "Http" && (name == "serve" || name == "serve_n") {
+                            return true;
+                        }
+                    }
+                    if matches!(name.as_str(), "exec" | "query" | "close") {
+                        return true;
+                    }
+                    if let Some((tname, mname)) = checked
+                        .method_targets
+                        .get(&(expr.span.start, expr.span.end))
+                        .or_else(|| checked.method_targets.get(&(callee.span.start, callee.span.end)))
+                    {
+                        if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                            if !sig.uses.is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Ident(fname) => {
+                    if let Some(sig) = checked.functions.get(fname) {
+                        if !sig.uses.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            expr_uses_ctx(callee, checked) || args.iter().any(|a| expr_uses_ctx(a, checked))
+        }
+        ExprKind::List(elems) => elems.iter().any(|e| expr_uses_ctx(e, checked)),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_ctx(e, checked)),
+        ExprKind::Field { base, .. } => expr_uses_ctx(base, checked),
+        ExprKind::Index { base, index } => {
+            expr_uses_ctx(base, checked) || expr_uses_ctx(index, checked)
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) => expr_uses_ctx(inner, checked),
+        ExprKind::Binary { left, right, .. } => {
+            expr_uses_ctx(left, checked) || expr_uses_ctx(right, checked)
+        }
+        ExprKind::NullCoalesce { expr: a, fallback: b } => {
+            expr_uses_ctx(a, checked) || expr_uses_ctx(b, checked)
+        }
+        ExprKind::Catch {
+            expr: inner,
+            handler,
+            ..
+        } => expr_uses_ctx(inner, checked) || block_uses_ctx(handler, checked),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_uses_ctx(cond, checked)
+                || block_uses_ctx(then_block, checked)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| block_uses_ctx(b, checked))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_uses_ctx(scrutinee, checked)
+                || arms.iter().any(|a| expr_uses_ctx(&a.body, checked))
+        }
+        ExprKind::With { .. } | ExprKind::Spawn { .. } => true,
+        ExprKind::Scope { body } | ExprKind::Block(body) => block_uses_ctx(body, checked),
+        ExprKind::Closure { body, .. } => expr_uses_ctx(body, checked),
+        _ => false,
+    }
+}
+
+fn block_uses_ctx(block: &Block, checked: &CheckedProgram) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } | Stmt::Fail { value, .. } => expr_uses_ctx(value, checked),
+        Stmt::Assign { target, value, .. } => {
+            expr_uses_ctx(target, checked) || expr_uses_ctx(value, checked)
+        }
+        Stmt::Return { value, .. } => value.as_ref().is_some_and(|v| expr_uses_ctx(v, checked)),
+        Stmt::While { cond, body, .. } => {
+            expr_uses_ctx(cond, checked) || block_uses_ctx(body, checked)
+        }
+        Stmt::Loop { body, .. } => block_uses_ctx(body, checked),
+        Stmt::For { iter, body, .. } => {
+            let iter_uses = match iter {
+                ForIter::Range { start, end, .. } => {
+                    expr_uses_ctx(start, checked) || expr_uses_ctx(end, checked)
+                }
+                ForIter::Expr(e) => expr_uses_ctx(e, checked),
+            };
+            iter_uses || block_uses_ctx(body, checked)
+        }
+        Stmt::Expr(e) => expr_uses_ctx(e, checked),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+    })
 }
 
 fn collect_free_idents_block(block: &Block, seen: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -8682,23 +10727,31 @@ mod tests {
             trait_impls: HashSet::new(),
             methods: HashMap::new(),
             functions: HashMap::new(),
+            extern_fns: HashMap::new(),
             node_types: HashMap::new(),
             node_errors: HashMap::new(),
             generic_calls: HashMap::new(),
             method_targets: HashMap::new(),
+            closure_captures: HashMap::new(),
             json_types: BTreeSet::new(),
+            needs_sqlite: false,
+            needs_tls: false,
+            needs_pthread: false,
         }
     }
 
-    fn compile_and_run_c_with_opts(
+    fn compile_and_run_c_with_libs(
         c_src: &str,
+        extra_c: Option<&str>,
         tag: &str,
         opt: &str,
         pthread: bool,
+        libs: &[&str],
     ) -> (i32, String, String) {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
         let c_path = dir.join(format!("monster_cg_{}_{}.c", tag, pid));
+        let extra_path = dir.join(format!("monster_cg_{}_{}_extra.c", tag, pid));
         let bin_path = dir.join(format!("monster_cg_{}_{}", tag, pid));
         std::fs::write(&c_path, c_src).expect("write temp c file");
 
@@ -8714,11 +10767,20 @@ mod tests {
         if pthread {
             cmd.arg("-pthread");
         }
-        cmd.arg(&c_path).arg("-o").arg(&bin_path);
+        cmd.arg(&c_path);
+        if let Some(ec) = extra_c {
+            std::fs::write(&extra_path, ec).expect("write extra c file");
+            cmd.arg(&extra_path);
+        }
+        cmd.arg("-o").arg(&bin_path);
+        for lib in libs {
+            cmd.arg(lib);
+        }
         let compile = cmd.output().expect("invoke gcc");
 
         if !compile.status.success() {
             let _ = std::fs::remove_file(&c_path);
+            let _ = std::fs::remove_file(&extra_path);
             panic!(
                 "gcc failed:\nstdout:\n{}\nstderr:\n{}\n--- C SOURCE ---\n{}",
                 String::from_utf8_lossy(&compile.stdout),
@@ -8729,12 +10791,22 @@ mod tests {
 
         let run = Command::new(&bin_path).output().expect("run compiled binary");
         let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&extra_path);
         let _ = std::fs::remove_file(&bin_path);
         (
             run.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&run.stdout).to_string(),
             String::from_utf8_lossy(&run.stderr).to_string(),
         )
+    }
+
+    fn compile_and_run_c_with_opts(
+        c_src: &str,
+        tag: &str,
+        opt: &str,
+        pthread: bool,
+    ) -> (i32, String, String) {
+        compile_and_run_c_with_libs(c_src, None, tag, opt, pthread, &[])
     }
 
     fn compile_and_run_c(c_src: &str, tag: &str) -> (i32, String, String) {
@@ -12645,5 +14717,2083 @@ mod tests {
         let (code, stdout, _) = compile_and_run_c_o3_pthread(&c, "net_scope_spawn");
         assert_eq!(code, 0);
         assert!(stdout.contains("[PASS] net mock and scope spawn"));
+    }
+
+    #[test]
+    fn test_v03_closures_captures_and_list_higher_order() {
+        let test_decl = TestDecl {
+            name: "closures and list higher order".into(),
+            body: Block {
+                stmts: vec![
+                    // let prefix = "hi-"
+                    Stmt::Let {
+                        name: "prefix".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Str("hi-".into()),
+                            span: sp(1, 2),
+                        },
+                        span: sp(3, 4),
+                    },
+                    // let factor = 2
+                    Stmt::Let {
+                        name: "factor".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Int(2),
+                            span: sp(5, 6),
+                        },
+                        span: sp(7, 8),
+                    },
+                    // let tagger = |name: Str| -> Str { return prefix + name }
+                    Stmt::Let {
+                        name: "tagger".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Closure {
+                                params: vec![ClosureParam {
+                                    name: "name".into(),
+                                    ty: Some(TypeExpr::Named {
+                                        name: "Str".into(),
+                                        args: vec![],
+                                        span: sp(9, 10),
+                                    }),
+                                    span: sp(11, 12),
+                                }],
+                                ret_type: Some(TypeExpr::Named {
+                                    name: "Str".into(),
+                                    args: vec![],
+                                    span: sp(13, 14),
+                                }),
+                                body: Box::new(Expr {
+                                    kind: ExprKind::Block(Block {
+                                        stmts: vec![Stmt::Return {
+                                            value: Some(Expr {
+                                                kind: ExprKind::Binary {
+                                                    op: BinOp::Add,
+                                                    left: Box::new(Expr {
+                                                        kind: ExprKind::Ident("prefix".into()),
+                                                        span: sp(15, 16),
+                                                    }),
+                                                    right: Box::new(Expr {
+                                                        kind: ExprKind::Ident("name".into()),
+                                                        span: sp(17, 18),
+                                                    }),
+                                                },
+                                                span: sp(19, 20),
+                                            }),
+                                            span: sp(21, 22),
+                                        }],
+                                        span: sp(23, 24),
+                                    }),
+                                    span: sp(25, 26),
+                                }),
+                            },
+                            span: sp(27, 28),
+                        },
+                        span: sp(29, 30),
+                    },
+                    // let tagger_copy = tagger
+                    Stmt::Let {
+                        name: "tagger_copy".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Ident("tagger".into()),
+                            span: sp(31, 32),
+                        },
+                        span: sp(33, 34),
+                    },
+                    // assert_eq(tagger_copy("ada"), "hi-ada")
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert_eq".into()),
+                                span: sp(35, 36),
+                            }),
+                            type_args: vec![],
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("tagger_copy".into()),
+                                            span: sp(37, 38),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![Expr {
+                                            kind: ExprKind::Str("ada".into()),
+                                            span: sp(39, 40),
+                                        }],
+                                    },
+                                    span: sp(41, 42),
+                                },
+                                Expr {
+                                    kind: ExprKind::Str("hi-ada".into()),
+                                    span: sp(43, 44),
+                                },
+                            ],
+                        },
+                        span: sp(45, 46),
+                    }),
+                    // let nums = [1, 2, 3, 4]
+                    Stmt::Let {
+                        name: "nums".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::List(vec![
+                                Expr { kind: ExprKind::Int(1), span: sp(47, 48) },
+                                Expr { kind: ExprKind::Int(2), span: sp(49, 50) },
+                                Expr { kind: ExprKind::Int(3), span: sp(51, 52) },
+                                Expr { kind: ExprKind::Int(4), span: sp(53, 54) },
+                            ]),
+                            span: sp(55, 56),
+                        },
+                        span: sp(57, 58),
+                    },
+                    // let doubled = nums.map(|x: Int| -> Int { x * factor })
+                    Stmt::Let {
+                        name: "doubled".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Field {
+                                        base: Box::new(Expr {
+                                            kind: ExprKind::Ident("nums".into()),
+                                            span: sp(59, 60),
+                                        }),
+                                        name: "map".into(),
+                                    },
+                                    span: sp(61, 62),
+                                }),
+                                type_args: vec![],
+                                args: vec![Expr {
+                                    kind: ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: Some(TypeExpr::Named {
+                                                name: "Int".into(),
+                                                args: vec![],
+                                                span: sp(63, 64),
+                                            }),
+                                            span: sp(65, 66),
+                                        }],
+                                        ret_type: Some(TypeExpr::Named {
+                                            name: "Int".into(),
+                                            args: vec![],
+                                            span: sp(67, 68),
+                                        }),
+                                        body: Box::new(Expr {
+                                            kind: ExprKind::Binary {
+                                                op: BinOp::Mul,
+                                                left: Box::new(Expr {
+                                                    kind: ExprKind::Ident("x".into()),
+                                                    span: sp(69, 70),
+                                                }),
+                                                right: Box::new(Expr {
+                                                    kind: ExprKind::Ident("factor".into()),
+                                                    span: sp(71, 72),
+                                                }),
+                                            },
+                                            span: sp(73, 74),
+                                        }),
+                                    },
+                                    span: sp(75, 76),
+                                }],
+                            },
+                            span: sp(77, 78),
+                        },
+                        span: sp(79, 80),
+                    },
+                    // let evens = doubled.filter(|x: Int| -> Bool { x > 4 })
+                    Stmt::Let {
+                        name: "evens".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Field {
+                                        base: Box::new(Expr {
+                                            kind: ExprKind::Ident("doubled".into()),
+                                            span: sp(81, 82),
+                                        }),
+                                        name: "filter".into(),
+                                    },
+                                    span: sp(83, 84),
+                                }),
+                                type_args: vec![],
+                                args: vec![Expr {
+                                    kind: ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: Some(TypeExpr::Named {
+                                                name: "Int".into(),
+                                                args: vec![],
+                                                span: sp(85, 86),
+                                            }),
+                                            span: sp(87, 88),
+                                        }],
+                                        ret_type: Some(TypeExpr::Named {
+                                            name: "Bool".into(),
+                                            args: vec![],
+                                            span: sp(89, 90),
+                                        }),
+                                        body: Box::new(Expr {
+                                            kind: ExprKind::Binary {
+                                                op: BinOp::Gt,
+                                                left: Box::new(Expr {
+                                                    kind: ExprKind::Ident("x".into()),
+                                                    span: sp(91, 92),
+                                                }),
+                                                right: Box::new(Expr {
+                                                    kind: ExprKind::Int(4),
+                                                    span: sp(93, 94),
+                                                }),
+                                            },
+                                            span: sp(95, 96),
+                                        }),
+                                    },
+                                    span: sp(97, 98),
+                                }],
+                            },
+                            span: sp(99, 100),
+                        },
+                        span: sp(101, 102),
+                    },
+                    // assert_eq(evens.len(), 2)
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert_eq".into()),
+                                span: sp(103, 104),
+                            }),
+                            type_args: vec![],
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Field {
+                                                base: Box::new(Expr {
+                                                    kind: ExprKind::Ident("evens".into()),
+                                                    span: sp(105, 106),
+                                                }),
+                                                name: "len".into(),
+                                            },
+                                            span: sp(107, 108),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![],
+                                    },
+                                    span: sp(109, 110),
+                                },
+                                Expr { kind: ExprKind::Int(2), span: sp(111, 112) },
+                            ],
+                        },
+                        span: sp(113, 114),
+                    }),
+                    // assert(evens.any(|x: Int| -> Bool { x == 8 }))
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert".into()),
+                                span: sp(115, 116),
+                            }),
+                            type_args: vec![],
+                            args: vec![Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Field {
+                                            base: Box::new(Expr {
+                                                kind: ExprKind::Ident("evens".into()),
+                                                span: sp(117, 118),
+                                            }),
+                                            name: "any".into(),
+                                        },
+                                        span: sp(119, 120),
+                                    }),
+                                    type_args: vec![],
+                                    args: vec![Expr {
+                                        kind: ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "x".into(),
+                                                ty: Some(TypeExpr::Named {
+                                                    name: "Int".into(),
+                                                    args: vec![],
+                                                    span: sp(121, 122),
+                                                }),
+                                                span: sp(123, 124),
+                                            }],
+                                            ret_type: Some(TypeExpr::Named {
+                                                name: "Bool".into(),
+                                                args: vec![],
+                                                span: sp(125, 126),
+                                            }),
+                                            body: Box::new(Expr {
+                                                kind: ExprKind::Binary {
+                                                    op: BinOp::Eq,
+                                                    left: Box::new(Expr {
+                                                        kind: ExprKind::Ident("x".into()),
+                                                        span: sp(127, 128),
+                                                    }),
+                                                    right: Box::new(Expr {
+                                                        kind: ExprKind::Int(8),
+                                                        span: sp(129, 130),
+                                                    }),
+                                                },
+                                                span: sp(131, 132),
+                                            }),
+                                        },
+                                        span: sp(133, 134),
+                                    }],
+                                },
+                                span: sp(135, 136),
+                            }],
+                        },
+                        span: sp(137, 138),
+                    }),
+                    // assert(evens.all(|x: Int| -> Bool { x >= 6 }))
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert".into()),
+                                span: sp(139, 140),
+                            }),
+                            type_args: vec![],
+                            args: vec![Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Field {
+                                            base: Box::new(Expr {
+                                                kind: ExprKind::Ident("evens".into()),
+                                                span: sp(141, 142),
+                                            }),
+                                            name: "all".into(),
+                                        },
+                                        span: sp(143, 144),
+                                    }),
+                                    type_args: vec![],
+                                    args: vec![Expr {
+                                        kind: ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "x".into(),
+                                                ty: Some(TypeExpr::Named {
+                                                    name: "Int".into(),
+                                                    args: vec![],
+                                                    span: sp(145, 146),
+                                                }),
+                                                span: sp(147, 148),
+                                            }],
+                                            ret_type: Some(TypeExpr::Named {
+                                                name: "Bool".into(),
+                                                args: vec![],
+                                                span: sp(149, 150),
+                                            }),
+                                            body: Box::new(Expr {
+                                                kind: ExprKind::Binary {
+                                                    op: BinOp::Gte,
+                                                    left: Box::new(Expr {
+                                                        kind: ExprKind::Ident("x".into()),
+                                                        span: sp(151, 152),
+                                                    }),
+                                                    right: Box::new(Expr {
+                                                        kind: ExprKind::Int(6),
+                                                        span: sp(153, 154),
+                                                    }),
+                                                },
+                                                span: sp(155, 156),
+                                            }),
+                                        },
+                                        span: sp(157, 158),
+                                    }],
+                                },
+                                span: sp(159, 160),
+                            }],
+                        },
+                        span: sp(161, 162),
+                    }),
+                    // let strs = nums.map(|x: Int| -> Str { Int.to_str(x) })
+                    Stmt::Let {
+                        name: "strs".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Field {
+                                        base: Box::new(Expr {
+                                            kind: ExprKind::Ident("nums".into()),
+                                            span: sp(163, 164),
+                                        }),
+                                        name: "map".into(),
+                                    },
+                                    span: sp(165, 166),
+                                }),
+                                type_args: vec![],
+                                args: vec![Expr {
+                                    kind: ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: Some(TypeExpr::Named {
+                                                name: "Int".into(),
+                                                args: vec![],
+                                                span: sp(167, 168),
+                                            }),
+                                            span: sp(169, 170),
+                                        }],
+                                        ret_type: Some(TypeExpr::Named {
+                                            name: "Str".into(),
+                                            args: vec![],
+                                            span: sp(171, 172),
+                                        }),
+                                        body: Box::new(Expr {
+                                            kind: ExprKind::Call {
+                                                callee: Box::new(Expr {
+                                                    kind: ExprKind::Field {
+                                                        base: Box::new(Expr {
+                                                            kind: ExprKind::Ident("Int".into()),
+                                                            span: sp(173, 174),
+                                                        }),
+                                                        name: "to_str".into(),
+                                                    },
+                                                    span: sp(175, 176),
+                                                }),
+                                                type_args: vec![],
+                                                args: vec![Expr {
+                                                    kind: ExprKind::Ident("x".into()),
+                                                    span: sp(177, 178),
+                                                }],
+                                            },
+                                            span: sp(179, 180),
+                                        }),
+                                    },
+                                    span: sp(181, 182),
+                                }],
+                            },
+                            span: sp(183, 184),
+                        },
+                        span: sp(185, 186),
+                    },
+                    // strs.each(|s: Str| -> Unit { Io.println(s) })
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Field {
+                                    base: Box::new(Expr {
+                                        kind: ExprKind::Ident("strs".into()),
+                                        span: sp(187, 188),
+                                    }),
+                                    name: "each".into(),
+                                },
+                                span: sp(189, 190),
+                            }),
+                            type_args: vec![],
+                            args: vec![Expr {
+                                kind: ExprKind::Closure {
+                                    params: vec![ClosureParam {
+                                        name: "s".into(),
+                                        ty: Some(TypeExpr::Named {
+                                            name: "Str".into(),
+                                            args: vec![],
+                                            span: sp(191, 192),
+                                        }),
+                                        span: sp(193, 194),
+                                    }],
+                                    ret_type: Some(TypeExpr::Unit(sp(195, 196))),
+                                    body: Box::new(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Field {
+                                                    base: Box::new(Expr {
+                                                        kind: ExprKind::Ident("Io".into()),
+                                                        span: sp(197, 198),
+                                                    }),
+                                                    name: "println".into(),
+                                                },
+                                                span: sp(199, 200),
+                                            }),
+                                            type_args: vec![],
+                                            args: vec![Expr {
+                                                kind: ExprKind::Ident("s".into()),
+                                                span: sp(201, 202),
+                                            }],
+                                        },
+                                        span: sp(203, 204),
+                                    }),
+                                },
+                                span: sp(205, 206),
+                            }],
+                        },
+                        span: sp(207, 208),
+                    }),
+                ],
+                span: sp(209, 210),
+            },
+            span: sp(211, 212),
+        };
+
+        let mut checked = empty_checked(Program {
+            items: vec![Item::Test(test_decl)],
+        });
+        let fn_str_str = Type::Fn {
+            params: vec![Type::Str],
+            ret: Box::new(Type::Str),
+        };
+        let fn_int_int = Type::Fn {
+            params: vec![Type::Int],
+            ret: Box::new(Type::Int),
+        };
+        let fn_int_bool = Type::Fn {
+            params: vec![Type::Int],
+            ret: Box::new(Type::Bool),
+        };
+        let fn_int_str = Type::Fn {
+            params: vec![Type::Int],
+            ret: Box::new(Type::Str),
+        };
+        let fn_str_unit = Type::Fn {
+            params: vec![Type::Str],
+            ret: Box::new(Type::Unit),
+        };
+        checked.node_types.insert((1, 2), Type::Str);
+        checked.node_types.insert((3, 4), Type::Str);
+        checked.node_types.insert((5, 6), Type::Int);
+        checked.node_types.insert((7, 8), Type::Int);
+        checked.node_types.insert((19, 20), Type::Str);
+        checked.node_types.insert((27, 28), fn_str_str.clone());
+        checked.node_types.insert((29, 30), fn_str_str.clone());
+        checked.node_types.insert((31, 32), fn_str_str.clone());
+        checked.node_types.insert((33, 34), fn_str_str);
+        checked.node_types.insert((41, 42), Type::Str);
+        checked
+            .closure_captures
+            .insert((27, 28), vec![("prefix".into(), Type::Str)]);
+        checked
+            .node_types
+            .insert((55, 56), Type::List(Box::new(Type::Int)));
+        checked
+            .node_types
+            .insert((57, 58), Type::List(Box::new(Type::Int)));
+        checked.node_types.insert((75, 76), fn_int_int);
+        checked
+            .node_types
+            .insert((77, 78), Type::List(Box::new(Type::Int)));
+        checked
+            .node_types
+            .insert((79, 80), Type::List(Box::new(Type::Int)));
+        checked
+            .closure_captures
+            .insert((75, 76), vec![("factor".into(), Type::Int)]);
+        checked.node_types.insert((97, 98), fn_int_bool.clone());
+        checked
+            .node_types
+            .insert((99, 100), Type::List(Box::new(Type::Int)));
+        checked
+            .node_types
+            .insert((101, 102), Type::List(Box::new(Type::Int)));
+        checked.node_types.insert((133, 134), fn_int_bool.clone());
+        checked.node_types.insert((157, 158), fn_int_bool);
+        checked.node_types.insert((181, 182), fn_int_str);
+        checked
+            .node_types
+            .insert((183, 184), Type::List(Box::new(Type::Str)));
+        checked
+            .node_types
+            .insert((185, 186), Type::List(Box::new(Type::Str)));
+        checked.node_types.insert((205, 206), fn_str_unit);
+
+        let c = generate_c(&checked, true);
+        assert!(c.contains("_MnClosEnv_"));
+        assert!(c.contains("_mn_clos_retain_"));
+        assert!(c.contains("_mn_clos_drop_"));
+        assert!(!c.contains("<sqlite3.h>"));
+        assert!(!c.contains("<openssl/ssl.h>"));
+
+        let (code, stdout, _) = compile_and_run_c_o3_pthread(&c, "v03_closures");
+        assert_eq!(code, 0);
+        assert!(stdout.contains("1\n2\n3\n4\n"));
+        assert!(stdout.contains("[PASS] closures and list higher order"));
+    }
+
+    #[test]
+    fn test_v03_extern_fn_c_abi() {
+        let ext_add_len = ExternFnDecl {
+            is_pub: false,
+            name: "c_add_len".into(),
+            c_name: Some("mn_test_add_len".into()),
+            params: vec![
+                Param {
+                    name: "s".into(),
+                    is_mut: false,
+                    ty: TypeExpr::Named {
+                        name: "Str".into(),
+                        args: vec![],
+                        span: sp(1, 2),
+                    },
+                    span: sp(3, 4),
+                },
+                Param {
+                    name: "k".into(),
+                    is_mut: false,
+                    ty: TypeExpr::Named {
+                        name: "Int".into(),
+                        args: vec![],
+                        span: sp(5, 6),
+                    },
+                    span: sp(7, 8),
+                },
+            ],
+            ret_type: Some(TypeExpr::Named {
+                name: "Int".into(),
+                args: vec![],
+                span: sp(9, 10),
+            }),
+            span: sp(11, 12),
+        };
+        let ext_greet = ExternFnDecl {
+            is_pub: false,
+            name: "c_greet".into(),
+            c_name: Some("mn_test_greet".into()),
+            params: vec![Param {
+                name: "name".into(),
+                is_mut: false,
+                ty: TypeExpr::Named {
+                    name: "Str".into(),
+                    args: vec![],
+                    span: sp(13, 14),
+                },
+                span: sp(15, 16),
+            }],
+            ret_type: Some(TypeExpr::Named {
+                name: "Str".into(),
+                args: vec![],
+                span: sp(17, 18),
+            }),
+            span: sp(19, 20),
+        };
+
+        let test_decl = TestDecl {
+            name: "extern fn c abi".into(),
+            body: Block {
+                stmts: vec![
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert_eq".into()),
+                                span: sp(21, 22),
+                            }),
+                            type_args: vec![],
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("c_add_len".into()),
+                                            span: sp(23, 24),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![
+                                            Expr {
+                                                kind: ExprKind::Str("monster".into()),
+                                                span: sp(25, 26),
+                                            },
+                                            Expr {
+                                                kind: ExprKind::Int(10),
+                                                span: sp(27, 28),
+                                            },
+                                        ],
+                                    },
+                                    span: sp(29, 30),
+                                },
+                                Expr {
+                                    kind: ExprKind::Int(17),
+                                    span: sp(31, 32),
+                                },
+                            ],
+                        },
+                        span: sp(33, 34),
+                    }),
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("assert_eq".into()),
+                                span: sp(35, 36),
+                            }),
+                            type_args: vec![],
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("c_greet".into()),
+                                            span: sp(37, 38),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![Expr {
+                                            kind: ExprKind::Str("world".into()),
+                                            span: sp(39, 40),
+                                        }],
+                                    },
+                                    span: sp(41, 42),
+                                },
+                                Expr {
+                                    kind: ExprKind::Str("hello world".into()),
+                                    span: sp(43, 44),
+                                },
+                            ],
+                        },
+                        span: sp(45, 46),
+                    }),
+                ],
+                span: sp(47, 48),
+            },
+            span: sp(49, 50),
+        };
+
+        let mut checked = empty_checked(Program {
+            items: vec![
+                Item::ExternFn(ext_add_len),
+                Item::ExternFn(ext_greet),
+                Item::Test(test_decl),
+            ],
+        });
+        checked.extern_fns.insert(
+            "c_add_len".into(),
+            ExternFnSig {
+                name: "c_add_len".into(),
+                c_name: "mn_test_add_len".into(),
+                params: vec![("s".into(), Type::Str), ("k".into(), Type::Int)],
+                ret: Type::Int,
+            },
+        );
+        checked.extern_fns.insert(
+            "c_greet".into(),
+            ExternFnSig {
+                name: "c_greet".into(),
+                c_name: "mn_test_greet".into(),
+                params: vec![("name".into(), Type::Str)],
+                ret: Type::Str,
+            },
+        );
+        checked.node_types.insert((29, 30), Type::Int);
+        checked.node_types.insert((41, 42), Type::Str);
+
+        let c = generate_c(&checked, true);
+        assert!(c.contains("extern int64_t mn_test_add_len(const char*, int64_t);"));
+        assert!(c.contains("extern const char* mn_test_greet(const char*);"));
+
+        let extra_c = r#"
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+int64_t mn_test_add_len(const char* s, int64_t k) {
+    return (int64_t)strlen(s) + k;
+}
+const char* mn_test_greet(const char* name) {
+    static char buf[128];
+    snprintf(buf, sizeof(buf), "hello %s", name);
+    return buf;
+}
+"#;
+        let (code, stdout, _) =
+            compile_and_run_c_with_libs(&c, Some(extra_c), "v03_extern", "-O3", true, &[]);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] extern fn c abi"));
+    }
+
+    #[test]
+    fn test_v03_http_server_serve_n_and_real_tcp_client() {
+        let port_num: i64 = 18700 + (std::process::id() % 1000) as i64;
+        let url_get = format!("http://127.0.0.1:{}/ping", port_num);
+        let url_post = format!("http://127.0.0.1:{}/echo", port_num);
+
+        let port_alias = TypeAliasDecl {
+            is_pub: false,
+            name: "Port".into(),
+            distinct: true,
+            base: TypeExpr::Named {
+                name: "Int".into(),
+                args: vec![],
+                span: sp(1, 2),
+            },
+            refinement: Some(Refinement::Range {
+                min: 1,
+                max: 65535,
+                inclusive: true,
+                span: sp(3, 4),
+            }),
+            span: sp(5, 6),
+        };
+
+        // fn run_server(port: Port) -> Bool uses (Net)
+        let run_server = FnDecl {
+            is_pub: false,
+            name: "run_server".into(),
+            type_params: vec![],
+            params: vec![Param {
+                name: "port".into(),
+                is_mut: false,
+                ty: TypeExpr::Named {
+                    name: "Port".into(),
+                    args: vec![],
+                    span: sp(7, 8),
+                },
+                span: sp(9, 10),
+            }],
+            ret_type: Some(TypeExpr::Named {
+                name: "Bool".into(),
+                args: vec![],
+                span: sp(11, 12),
+            }),
+            err_type: None,
+            uses: vec!["Net".into()],
+            requires: vec![],
+            ensures: vec![],
+            body: Block {
+                stmts: vec![
+                    Stmt::Let {
+                        name: "r".into(),
+                        mutable: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Field {
+                                        base: Box::new(Expr {
+                                            kind: ExprKind::Ident("Http".into()),
+                                            span: sp(13, 14),
+                                        }),
+                                        name: "serve_n".into(),
+                                    },
+                                    span: sp(15, 16),
+                                }),
+                                type_args: vec![],
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Ident("port".into()),
+                                        span: sp(17, 18),
+                                    },
+                                    Expr {
+                                        kind: ExprKind::Int(2),
+                                        span: sp(19, 20),
+                                    },
+                                    Expr {
+                                        kind: ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "req".into(),
+                                                ty: Some(TypeExpr::Named {
+                                                    name: "HttpReq".into(),
+                                                    args: vec![],
+                                                    span: sp(21, 22),
+                                                }),
+                                                span: sp(23, 24),
+                                            }],
+                                            ret_type: Some(TypeExpr::Named {
+                                                name: "HttpRes".into(),
+                                                args: vec![],
+                                                span: sp(25, 26),
+                                            }),
+                                            body: Box::new(Expr {
+                                                kind: ExprKind::If {
+                                                    cond: Box::new(Expr {
+                                                        kind: ExprKind::Binary {
+                                                            op: BinOp::Eq,
+                                                            left: Box::new(Expr {
+                                                                kind: ExprKind::Field {
+                                                                    base: Box::new(Expr {
+                                                                        kind: ExprKind::Ident(
+                                                                            "req".into(),
+                                                                        ),
+                                                                        span: sp(27, 28),
+                                                                    }),
+                                                                    name: "method".into(),
+                                                                },
+                                                                span: sp(29, 30),
+                                                            }),
+                                                            right: Box::new(Expr {
+                                                                kind: ExprKind::Str("POST".into()),
+                                                                span: sp(31, 32),
+                                                            }),
+                                                        },
+                                                        span: sp(33, 34),
+                                                    }),
+                                                    then_block: Block {
+                                                        stmts: vec![Stmt::Expr(Expr {
+                                                            kind: ExprKind::Call {
+                                                                callee: Box::new(Expr {
+                                                                    kind: ExprKind::Field {
+                                                                        base: Box::new(Expr {
+                                                                            kind: ExprKind::Ident(
+                                                                                "Http".into(),
+                                                                            ),
+                                                                            span: sp(35, 36),
+                                                                        }),
+                                                                        name: "json".into(),
+                                                                    },
+                                                                    span: sp(37, 38),
+                                                                }),
+                                                                type_args: vec![],
+                                                                args: vec![Expr {
+                                                                    kind: ExprKind::Field {
+                                                                        base: Box::new(Expr {
+                                                                            kind: ExprKind::Ident(
+                                                                                "req".into(),
+                                                                            ),
+                                                                            span: sp(39, 40),
+                                                                        }),
+                                                                        name: "body".into(),
+                                                                    },
+                                                                    span: sp(41, 42),
+                                                                }],
+                                                            },
+                                                            span: sp(43, 44),
+                                                        })],
+                                                        span: sp(45, 46),
+                                                    },
+                                                    else_block: Some(Block {
+                                                        stmts: vec![Stmt::Expr(Expr {
+                                                            kind: ExprKind::Call {
+                                                                callee: Box::new(Expr {
+                                                                    kind: ExprKind::Field {
+                                                                        base: Box::new(Expr {
+                                                                            kind: ExprKind::Ident(
+                                                                                "Http".into(),
+                                                                            ),
+                                                                            span: sp(47, 48),
+                                                                        }),
+                                                                        name: "ok".into(),
+                                                                    },
+                                                                    span: sp(49, 50),
+                                                                }),
+                                                                type_args: vec![],
+                                                                args: vec![Expr {
+                                                                    kind: ExprKind::Binary {
+                                                                        op: BinOp::Add,
+                                                                        left: Box::new(Expr {
+                                                                            kind: ExprKind::Str(
+                                                                                "pong:".into(),
+                                                                            ),
+                                                                            span: sp(51, 52),
+                                                                        }),
+                                                                        right: Box::new(Expr {
+                                                                            kind: ExprKind::Field {
+                                                                                base: Box::new(Expr {
+                                                                                    kind: ExprKind::Ident(
+                                                                                        "req".into(),
+                                                                                    ),
+                                                                                    span: sp(53, 54),
+                                                                                }),
+                                                                                name: "path".into(),
+                                                                            },
+                                                                            span: sp(55, 56),
+                                                                        }),
+                                                                    },
+                                                                    span: sp(57, 58),
+                                                                }],
+                                                            },
+                                                            span: sp(59, 60),
+                                                        })],
+                                                        span: sp(61, 62),
+                                                    }),
+                                                },
+                                                span: sp(63, 64),
+                                            }),
+                                        },
+                                        span: sp(65, 66),
+                                    },
+                                ],
+                            },
+                            span: sp(67, 68),
+                        },
+                        span: sp(69, 70),
+                    },
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Field {
+                                    base: Box::new(Expr {
+                                        kind: ExprKind::Ident("r".into()),
+                                        span: sp(71, 72),
+                                    }),
+                                    name: "is_ok".into(),
+                                },
+                                span: sp(73, 74),
+                            }),
+                            type_args: vec![],
+                            args: vec![],
+                        },
+                        span: sp(75, 76),
+                    }),
+                ],
+                span: sp(77, 78),
+            },
+            span: sp(79, 80),
+        };
+
+        let test_decl = TestDecl {
+            name: "http serve_n and net client".into(),
+            body: Block {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::Scope {
+                        body: Block {
+                            stmts: vec![
+                                Stmt::Let {
+                                    name: "srv".into(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Expr {
+                                        kind: ExprKind::Spawn {
+                                            expr: Box::new(Expr {
+                                                kind: ExprKind::Call {
+                                                    callee: Box::new(Expr {
+                                                        kind: ExprKind::Ident("run_server".into()),
+                                                        span: sp(81, 82),
+                                                    }),
+                                                    type_args: vec![],
+                                                    args: vec![Expr {
+                                                        kind: ExprKind::Call {
+                                                            callee: Box::new(Expr {
+                                                                kind: ExprKind::Ident(
+                                                                    "Port".into(),
+                                                                ),
+                                                                span: sp(83, 84),
+                                                            }),
+                                                            type_args: vec![],
+                                                            args: vec![Expr {
+                                                                kind: ExprKind::Int(port_num),
+                                                                span: sp(85, 86),
+                                                            }],
+                                                        },
+                                                        span: sp(87, 88),
+                                                    }],
+                                                },
+                                                span: sp(89, 90),
+                                            }),
+                                        },
+                                        span: sp(91, 92),
+                                    },
+                                    span: sp(93, 94),
+                                },
+                                // Retry GET until server thread reaches listen()
+                                Stmt::Let {
+                                    name: "got1".into(),
+                                    mutable: true,
+                                    ty: None,
+                                    value: Expr {
+                                        kind: ExprKind::Str("".into()),
+                                        span: sp(95, 96),
+                                    },
+                                    span: sp(97, 98),
+                                },
+                                Stmt::Let {
+                                    name: "tries".into(),
+                                    mutable: true,
+                                    ty: None,
+                                    value: Expr {
+                                        kind: ExprKind::Int(0),
+                                        span: sp(99, 100),
+                                    },
+                                    span: sp(101, 102),
+                                },
+                                Stmt::While {
+                                    cond: Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Lt,
+                                            left: Box::new(Expr {
+                                                kind: ExprKind::Ident("tries".into()),
+                                                span: sp(103, 104),
+                                            }),
+                                            right: Box::new(Expr {
+                                                kind: ExprKind::Int(50),
+                                                span: sp(105, 106),
+                                            }),
+                                        },
+                                        span: sp(107, 108),
+                                    },
+                                    body: Block {
+                                        stmts: vec![
+                                            Stmt::Assign {
+                                                target: Expr {
+                                                    kind: ExprKind::Ident("tries".into()),
+                                                    span: sp(109, 110),
+                                                },
+                                                value: Expr {
+                                                    kind: ExprKind::Binary {
+                                                        op: BinOp::Add,
+                                                        left: Box::new(Expr {
+                                                            kind: ExprKind::Ident("tries".into()),
+                                                            span: sp(111, 112),
+                                                        }),
+                                                        right: Box::new(Expr {
+                                                            kind: ExprKind::Int(1),
+                                                            span: sp(113, 114),
+                                                        }),
+                                                    },
+                                                    span: sp(115, 116),
+                                                },
+                                                span: sp(117, 118),
+                                            },
+                                            Stmt::Let {
+                                                name: "res1".into(),
+                                                mutable: false,
+                                                ty: None,
+                                                value: Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Field {
+                                                                base: Box::new(Expr {
+                                                                    kind: ExprKind::Ident(
+                                                                        "Net".into(),
+                                                                    ),
+                                                                    span: sp(119, 120),
+                                                                }),
+                                                                name: "http_get".into(),
+                                                            },
+                                                            span: sp(121, 122),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![Expr {
+                                                            kind: ExprKind::Str(url_get),
+                                                            span: sp(123, 124),
+                                                        }],
+                                                    },
+                                                    span: sp(125, 126),
+                                                },
+                                                span: sp(127, 128),
+                                            },
+                                            Stmt::Expr(Expr {
+                                                kind: ExprKind::Match {
+                                                    scrutinee: Box::new(Expr {
+                                                        kind: ExprKind::Ident("res1".into()),
+                                                        span: sp(129, 130),
+                                                    }),
+                                                    arms: vec![
+                                                        MatchArm {
+                                                            pattern: Pattern::Variant {
+                                                                enum_name: Some("Result".into()),
+                                                                variant_name: "Ok".into(),
+                                                                bindings: vec![Pattern::Ident(
+                                                                    "b".into(),
+                                                                    sp(131, 132),
+                                                                )],
+                                                                span: sp(133, 134),
+                                                            },
+                                                            body: Expr {
+                                                                kind: ExprKind::Block(Block {
+                                                                    stmts: vec![
+                                                                        Stmt::Assign {
+                                                                            target: Expr {
+                                                                                kind: ExprKind::Ident(
+                                                                                    "got1".into(),
+                                                                                ),
+                                                                                span: sp(135, 136),
+                                                                            },
+                                                                            value: Expr {
+                                                                                kind: ExprKind::Ident(
+                                                                                    "b".into(),
+                                                                                ),
+                                                                                span: sp(137, 138),
+                                                                            },
+                                                                            span: sp(139, 140),
+                                                                        },
+                                                                        Stmt::Break(sp(141, 142)),
+                                                                    ],
+                                                                    span: sp(143, 144),
+                                                                }),
+                                                                span: sp(145, 146),
+                                                            },
+                                                            span: sp(147, 148),
+                                                        },
+                                                        MatchArm {
+                                                            pattern: Pattern::Variant {
+                                                                enum_name: Some("Result".into()),
+                                                                variant_name: "Err".into(),
+                                                                bindings: vec![Pattern::Wildcard(
+                                                                    sp(149, 150),
+                                                                )],
+                                                                span: sp(151, 152),
+                                                            },
+                                                            body: Expr {
+                                                                kind: ExprKind::Unit,
+                                                                span: sp(153, 154),
+                                                            },
+                                                            span: sp(155, 156),
+                                                        },
+                                                    ],
+                                                },
+                                                span: sp(157, 158),
+                                            }),
+                                        ],
+                                        span: sp(159, 160),
+                                    },
+                                    span: sp(161, 162),
+                                },
+                                Stmt::Expr(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("assert_eq".into()),
+                                            span: sp(163, 164),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![
+                                            Expr {
+                                                kind: ExprKind::Ident("got1".into()),
+                                                span: sp(165, 166),
+                                            },
+                                            Expr {
+                                                kind: ExprKind::Str("pong:/ping".into()),
+                                                span: sp(167, 168),
+                                            },
+                                        ],
+                                    },
+                                    span: sp(169, 170),
+                                }),
+                                // Second request: POST with body
+                                Stmt::Let {
+                                    name: "res2".into(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Field {
+                                                    base: Box::new(Expr {
+                                                        kind: ExprKind::Ident("Net".into()),
+                                                        span: sp(171, 172),
+                                                    }),
+                                                    name: "http_post".into(),
+                                                },
+                                                span: sp(173, 174),
+                                            }),
+                                            type_args: vec![],
+                                            args: vec![
+                                                Expr {
+                                                    kind: ExprKind::Str(url_post),
+                                                    span: sp(175, 176),
+                                                },
+                                                Expr {
+                                                    kind: ExprKind::Str("{\"ok\":true}".into()),
+                                                    span: sp(177, 178),
+                                                },
+                                            ],
+                                        },
+                                        span: sp(179, 180),
+                                    },
+                                    span: sp(181, 182),
+                                },
+                                Stmt::Expr(Expr {
+                                    kind: ExprKind::Match {
+                                        scrutinee: Box::new(Expr {
+                                            kind: ExprKind::Ident("res2".into()),
+                                            span: sp(183, 184),
+                                        }),
+                                        arms: vec![
+                                            MatchArm {
+                                                pattern: Pattern::Variant {
+                                                    enum_name: Some("Result".into()),
+                                                    variant_name: "Ok".into(),
+                                                    bindings: vec![Pattern::Ident(
+                                                        "b".into(),
+                                                        sp(185, 186),
+                                                    )],
+                                                    span: sp(187, 188),
+                                                },
+                                                body: Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Ident(
+                                                                "assert_eq".into(),
+                                                            ),
+                                                            span: sp(189, 190),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![
+                                                            Expr {
+                                                                kind: ExprKind::Ident("b".into()),
+                                                                span: sp(191, 192),
+                                                            },
+                                                            Expr {
+                                                                kind: ExprKind::Str(
+                                                                    "{\"ok\":true}".into(),
+                                                                ),
+                                                                span: sp(193, 194),
+                                                            },
+                                                        ],
+                                                    },
+                                                    span: sp(195, 196),
+                                                },
+                                                span: sp(197, 198),
+                                            },
+                                            MatchArm {
+                                                pattern: Pattern::Variant {
+                                                    enum_name: Some("Result".into()),
+                                                    variant_name: "Err".into(),
+                                                    bindings: vec![Pattern::Wildcard(sp(199, 200))],
+                                                    span: sp(201, 202),
+                                                },
+                                                body: Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Ident("assert".into()),
+                                                            span: sp(203, 204),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![Expr {
+                                                            kind: ExprKind::Bool(false),
+                                                            span: sp(205, 206),
+                                                        }],
+                                                    },
+                                                    span: sp(207, 208),
+                                                },
+                                                span: sp(209, 210),
+                                            },
+                                        ],
+                                    },
+                                    span: sp(211, 212),
+                                }),
+                                Stmt::Expr(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("assert".into()),
+                                            span: sp(213, 214),
+                                        }),
+                                        type_args: vec![],
+                                        args: vec![Expr {
+                                            kind: ExprKind::Call {
+                                                callee: Box::new(Expr {
+                                                    kind: ExprKind::Field {
+                                                        base: Box::new(Expr {
+                                                            kind: ExprKind::Ident("srv".into()),
+                                                            span: sp(215, 216),
+                                                        }),
+                                                        name: "join".into(),
+                                                    },
+                                                    span: sp(217, 218),
+                                                }),
+                                                type_args: vec![],
+                                                args: vec![],
+                                            },
+                                            span: sp(219, 220),
+                                        }],
+                                    },
+                                    span: sp(221, 222),
+                                }),
+                            ],
+                            span: sp(223, 224),
+                        },
+                    },
+                    span: sp(225, 226),
+                })],
+                span: sp(227, 228),
+            },
+            span: sp(229, 230),
+        };
+
+        let mut checked = empty_checked(Program {
+            items: vec![
+                Item::TypeAlias(port_alias),
+                Item::Fn(run_server),
+                Item::Test(test_decl),
+            ],
+        });
+        checked.type_aliases.insert(
+            "Port".into(),
+            TypeAliasInfo {
+                name: "Port".into(),
+                distinct: true,
+                base: Type::Int,
+                refinement: Some(Refinement::Range {
+                    min: 1,
+                    max: 65535,
+                    inclusive: true,
+                    span: sp(3, 4),
+                }),
+            },
+        );
+        checked.functions.insert(
+            "run_server".into(),
+            FnSig {
+                name: "run_server".into(),
+                type_params: vec![],
+                self_mode: None,
+                params: vec![("port".into(), Type::Distinct("Port".into()))],
+                ret: Type::Bool,
+                err: None,
+                uses: ["Net".to_string()].into_iter().collect(),
+            },
+        );
+        let fn_req_res = Type::Fn {
+            params: vec![Type::Struct("HttpReq".into())],
+            ret: Box::new(Type::Struct("HttpRes".into())),
+        };
+        checked.node_types.insert((65, 66), fn_req_res);
+        checked.node_types.insert(
+            (67, 68),
+            Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
+        );
+        checked.node_types.insert(
+            (69, 70),
+            Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
+        );
+        checked
+            .node_types
+            .insert((91, 92), Type::Task(Box::new(Type::Bool)));
+        checked
+            .node_types
+            .insert((93, 94), Type::Task(Box::new(Type::Bool)));
+        checked.node_types.insert(
+            (125, 126),
+            Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+        );
+        checked.node_types.insert(
+            (127, 128),
+            Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+        );
+        checked.node_types.insert(
+            (179, 180),
+            Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+        );
+        checked.node_types.insert(
+            (181, 182),
+            Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+        );
+
+        let c = generate_c(&checked, true);
+        assert!(c.contains("mn_http_serve_n"));
+        assert!(c.contains("SO_REUSEADDR"));
+        assert!(c.contains("MnS_HttpReq"));
+        assert!(c.contains("MnS_HttpRes"));
+        assert!(!c.contains("<sqlite3.h>"));
+        assert!(!c.contains("<openssl/ssl.h>"));
+
+        let (code, stdout, _) = compile_and_run_c_o3_pthread(&c, "v03_http");
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] http serve_n and net client"));
+    }
+
+    #[test]
+    fn test_v03_sqlite_db_memory_exec_and_query() {
+        let test_decl = TestDecl {
+            name: "sqlite db memory exec and query".into(),
+            body: Block {
+                stmts: vec![
+                    // match Db.memory() { Ok(db) => { ... }, Err(_) => assert(false) }
+                    Stmt::Expr(Expr {
+                        kind: ExprKind::Match {
+                            scrutinee: Box::new(Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Field {
+                                            base: Box::new(Expr {
+                                                kind: ExprKind::Ident("Db".into()),
+                                                span: sp(1, 2),
+                                            }),
+                                            name: "memory".into(),
+                                        },
+                                        span: sp(3, 4),
+                                    }),
+                                    type_args: vec![],
+                                    args: vec![],
+                                },
+                                span: sp(5, 6),
+                            }),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: Pattern::Variant {
+                                        enum_name: Some("Result".into()),
+                                        variant_name: "Ok".into(),
+                                        bindings: vec![Pattern::Ident("db".into(), sp(7, 8))],
+                                        span: sp(9, 10),
+                                    },
+                                    body: Expr {
+                                        kind: ExprKind::Block(Block {
+                                            stmts: vec![
+                                                Stmt::Let {
+                                                    name: "r1".into(),
+                                                    mutable: false,
+                                                    ty: None,
+                                                    value: Expr {
+                                                        kind: ExprKind::Call {
+                                                            callee: Box::new(Expr {
+                                                                kind: ExprKind::Field {
+                                                                    base: Box::new(Expr {
+                                                                        kind: ExprKind::Ident(
+                                                                            "db".into(),
+                                                                        ),
+                                                                        span: sp(11, 12),
+                                                                    }),
+                                                                    name: "exec".into(),
+                                                                },
+                                                                span: sp(13, 14),
+                                                            }),
+                                                            type_args: vec![],
+                                                            args: vec![
+                                                                Expr {
+                                                                    kind: ExprKind::Str(
+                                                                        "CREATE TABLE users (name TEXT, score INT)".into(),
+                                                                    ),
+                                                                    span: sp(15, 16),
+                                                                },
+                                                                Expr {
+                                                                    kind: ExprKind::List(vec![]),
+                                                                    span: sp(17, 18),
+                                                                },
+                                                            ],
+                                                        },
+                                                        span: sp(19, 20),
+                                                    },
+                                                    span: sp(21, 22),
+                                                },
+                                                Stmt::Expr(Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Ident("assert".into()),
+                                                            span: sp(23, 24),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![Expr {
+                                                            kind: ExprKind::Call {
+                                                                callee: Box::new(Expr {
+                                                                    kind: ExprKind::Field {
+                                                                        base: Box::new(Expr {
+                                                                            kind: ExprKind::Ident(
+                                                                                "r1".into(),
+                                                                            ),
+                                                                            span: sp(25, 26),
+                                                                        }),
+                                                                        name: "is_ok".into(),
+                                                                    },
+                                                                    span: sp(27, 28),
+                                                                }),
+                                                                type_args: vec![],
+                                                                args: vec![],
+                                                            },
+                                                            span: sp(29, 30),
+                                                        }],
+                                                    },
+                                                    span: sp(31, 32),
+                                                }),
+                                                Stmt::Let {
+                                                    name: "r2".into(),
+                                                    mutable: false,
+                                                    ty: None,
+                                                    value: Expr {
+                                                        kind: ExprKind::Call {
+                                                            callee: Box::new(Expr {
+                                                                kind: ExprKind::Field {
+                                                                    base: Box::new(Expr {
+                                                                        kind: ExprKind::Ident(
+                                                                            "db".into(),
+                                                                        ),
+                                                                        span: sp(33, 34),
+                                                                    }),
+                                                                    name: "exec".into(),
+                                                                },
+                                                                span: sp(35, 36),
+                                                            }),
+                                                            type_args: vec![],
+                                                            args: vec![
+                                                                Expr {
+                                                                    kind: ExprKind::Str(
+                                                                        "INSERT INTO users (name, score) VALUES (?, ?)".into(),
+                                                                    ),
+                                                                    span: sp(37, 38),
+                                                                },
+                                                                Expr {
+                                                                    kind: ExprKind::List(vec![
+                                                                        Expr {
+                                                                            kind: ExprKind::Str(
+                                                                                "alice".into(),
+                                                                            ),
+                                                                            span: sp(39, 40),
+                                                                        },
+                                                                        Expr {
+                                                                            kind: ExprKind::Str(
+                                                                                "95".into(),
+                                                                            ),
+                                                                            span: sp(41, 42),
+                                                                        },
+                                                                    ]),
+                                                                    span: sp(43, 44),
+                                                                },
+                                                            ],
+                                                        },
+                                                        span: sp(45, 46),
+                                                    },
+                                                    span: sp(47, 48),
+                                                },
+                                                Stmt::Expr(Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Ident("assert".into()),
+                                                            span: sp(49, 50),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![Expr {
+                                                            kind: ExprKind::Call {
+                                                                callee: Box::new(Expr {
+                                                                    kind: ExprKind::Field {
+                                                                        base: Box::new(Expr {
+                                                                            kind: ExprKind::Ident(
+                                                                                "r2".into(),
+                                                                            ),
+                                                                            span: sp(51, 52),
+                                                                        }),
+                                                                        name: "is_ok".into(),
+                                                                    },
+                                                                    span: sp(53, 54),
+                                                                }),
+                                                                type_args: vec![],
+                                                                args: vec![],
+                                                            },
+                                                            span: sp(55, 56),
+                                                        }],
+                                                    },
+                                                    span: sp(57, 58),
+                                                }),
+                                                Stmt::Let {
+                                                    name: "q".into(),
+                                                    mutable: false,
+                                                    ty: None,
+                                                    value: Expr {
+                                                        kind: ExprKind::Call {
+                                                            callee: Box::new(Expr {
+                                                                kind: ExprKind::Field {
+                                                                    base: Box::new(Expr {
+                                                                        kind: ExprKind::Ident(
+                                                                            "db".into(),
+                                                                        ),
+                                                                        span: sp(59, 60),
+                                                                    }),
+                                                                    name: "query".into(),
+                                                                },
+                                                                span: sp(61, 62),
+                                                            }),
+                                                            type_args: vec![],
+                                                            args: vec![
+                                                                Expr {
+                                                                    kind: ExprKind::Str(
+                                                                        "SELECT name, score FROM users WHERE name = ?".into(),
+                                                                    ),
+                                                                    span: sp(63, 64),
+                                                                },
+                                                                Expr {
+                                                                    kind: ExprKind::List(vec![
+                                                                        Expr {
+                                                                            kind: ExprKind::Str(
+                                                                                "alice".into(),
+                                                                            ),
+                                                                            span: sp(65, 66),
+                                                                        },
+                                                                    ]),
+                                                                    span: sp(67, 68),
+                                                                },
+                                                            ],
+                                                        },
+                                                        span: sp(69, 70),
+                                                    },
+                                                    span: sp(71, 72),
+                                                },
+                                                Stmt::Expr(Expr {
+                                                    kind: ExprKind::Match {
+                                                        scrutinee: Box::new(Expr {
+                                                            kind: ExprKind::Ident("q".into()),
+                                                            span: sp(73, 74),
+                                                        }),
+                                                        arms: vec![
+                                                            MatchArm {
+                                                                pattern: Pattern::Variant {
+                                                                    enum_name: Some("Result".into()),
+                                                                    variant_name: "Ok".into(),
+                                                                    bindings: vec![Pattern::Ident(
+                                                                        "rows".into(),
+                                                                        sp(75, 76),
+                                                                    )],
+                                                                    span: sp(77, 78),
+                                                                },
+                                                                body: Expr {
+                                                                    kind: ExprKind::Block(Block {
+                                                                        stmts: vec![
+                                                                            Stmt::Expr(Expr {
+                                                                                kind: ExprKind::Call {
+                                                                                    callee: Box::new(Expr {
+                                                                                        kind: ExprKind::Ident("assert_eq".into()),
+                                                                                        span: sp(79, 80),
+                                                                                    }),
+                                                                                    type_args: vec![],
+                                                                                    args: vec![
+                                                                                        Expr {
+                                                                                            kind: ExprKind::Call {
+                                                                                                callee: Box::new(Expr {
+                                                                                                    kind: ExprKind::Field {
+                                                                                                        base: Box::new(Expr {
+                                                                                                            kind: ExprKind::Ident("rows".into()),
+                                                                                                            span: sp(81, 82),
+                                                                                                        }),
+                                                                                                        name: "len".into(),
+                                                                                                    },
+                                                                                                    span: sp(83, 84),
+                                                                                                }),
+                                                                                                type_args: vec![],
+                                                                                                args: vec![],
+                                                                                            },
+                                                                                            span: sp(85, 86),
+                                                                                        },
+                                                                                        Expr {
+                                                                                            kind: ExprKind::Int(1),
+                                                                                            span: sp(87, 88),
+                                                                                        },
+                                                                                    ],
+                                                                                },
+                                                                                span: sp(89, 90),
+                                                                            }),
+                                                                            Stmt::Expr(Expr {
+                                                                                kind: ExprKind::Match {
+                                                                                    scrutinee: Box::new(Expr {
+                                                                                        kind: ExprKind::Index {
+                                                                                            base: Box::new(Expr {
+                                                                                                kind: ExprKind::Ident("rows".into()),
+                                                                                                span: sp(91, 92),
+                                                                                            }),
+                                                                                            index: Box::new(Expr {
+                                                                                                kind: ExprKind::Int(0),
+                                                                                                span: sp(93, 94),
+                                                                                            }),
+                                                                                        },
+                                                                                        span: sp(95, 96),
+                                                                                    }),
+                                                                                    arms: vec![
+                                                                                        MatchArm {
+                                                                                            pattern: Pattern::Variant {
+                                                                                                enum_name: Some("Option".into()),
+                                                                                                variant_name: "Some".into(),
+                                                                                                bindings: vec![Pattern::Ident("row".into(), sp(97, 98))],
+                                                                                                span: sp(99, 100),
+                                                                                            },
+                                                                                            body: Expr {
+                                                                                                kind: ExprKind::Call {
+                                                                                                    callee: Box::new(Expr {
+                                                                                                        kind: ExprKind::Ident("assert_eq".into()),
+                                                                                                        span: sp(101, 102),
+                                                                                                    }),
+                                                                                                    type_args: vec![],
+                                                                                                    args: vec![
+                                                                                                        Expr {
+                                                                                                            kind: ExprKind::NullCoalesce {
+                                                                                                                expr: Box::new(Expr {
+                                                                                                                    kind: ExprKind::Call {
+                                                                                                                        callee: Box::new(Expr {
+                                                                                                                            kind: ExprKind::Field {
+                                                                                                                                base: Box::new(Expr {
+                                                                                                                                    kind: ExprKind::Ident("row".into()),
+                                                                                                                                    span: sp(103, 104),
+                                                                                                                                }),
+                                                                                                                                name: "get".into(),
+                                                                                                                            },
+                                                                                                                            span: sp(105, 106),
+                                                                                                                        }),
+                                                                                                                        type_args: vec![],
+                                                                                                                        args: vec![Expr {
+                                                                                                                            kind: ExprKind::Str("score".into()),
+                                                                                                                            span: sp(107, 108),
+                                                                                                                        }],
+                                                                                                                    },
+                                                                                                                    span: sp(109, 110),
+                                                                                                                }),
+                                                                                                                fallback: Box::new(Expr {
+                                                                                                                    kind: ExprKind::Str("".into()),
+                                                                                                                    span: sp(111, 112),
+                                                                                                                }),
+                                                                                                            },
+                                                                                                            span: sp(113, 114),
+                                                                                                        },
+                                                                                                        Expr {
+                                                                                                            kind: ExprKind::Str("95".into()),
+                                                                                                            span: sp(115, 116),
+                                                                                                        },
+                                                                                                    ],
+                                                                                                },
+                                                                                                span: sp(117, 118),
+                                                                                            },
+                                                                                            span: sp(119, 120),
+                                                                                        },
+                                                                                        MatchArm {
+                                                                                            pattern: Pattern::Variant {
+                                                                                                enum_name: Some("Option".into()),
+                                                                                                variant_name: "None".into(),
+                                                                                                bindings: vec![],
+                                                                                                span: sp(121, 122),
+                                                                                            },
+                                                                                            body: Expr {
+                                                                                                kind: ExprKind::Call {
+                                                                                                    callee: Box::new(Expr {
+                                                                                                        kind: ExprKind::Ident("assert".into()),
+                                                                                                        span: sp(123, 124),
+                                                                                                    }),
+                                                                                                    type_args: vec![],
+                                                                                                    args: vec![Expr {
+                                                                                                        kind: ExprKind::Bool(false),
+                                                                                                        span: sp(125, 126),
+                                                                                                    }],
+                                                                                                },
+                                                                                                span: sp(127, 128),
+                                                                                            },
+                                                                                            span: sp(129, 130),
+                                                                                        },
+                                                                                    ],
+                                                                                },
+                                                                                span: sp(131, 132),
+                                                                            }),
+                                                                        ],
+                                                                        span: sp(133, 134),
+                                                                    }),
+                                                                    span: sp(135, 136),
+                                                                },
+                                                                span: sp(137, 138),
+                                                            },
+                                                            MatchArm {
+                                                                pattern: Pattern::Variant {
+                                                                    enum_name: Some("Result".into()),
+                                                                    variant_name: "Err".into(),
+                                                                    bindings: vec![Pattern::Wildcard(sp(139, 140))],
+                                                                    span: sp(141, 142),
+                                                                },
+                                                                body: Expr {
+                                                                    kind: ExprKind::Call {
+                                                                        callee: Box::new(Expr {
+                                                                            kind: ExprKind::Ident("assert".into()),
+                                                                            span: sp(143, 144),
+                                                                        }),
+                                                                        type_args: vec![],
+                                                                        args: vec![Expr {
+                                                                            kind: ExprKind::Bool(false),
+                                                                            span: sp(145, 146),
+                                                                        }],
+                                                                    },
+                                                                    span: sp(147, 148),
+                                                                },
+                                                                span: sp(149, 150),
+                                                            },
+                                                        ],
+                                                    },
+                                                    span: sp(151, 152),
+                                                }),
+                                                Stmt::Expr(Expr {
+                                                    kind: ExprKind::Call {
+                                                        callee: Box::new(Expr {
+                                                            kind: ExprKind::Field {
+                                                                base: Box::new(Expr {
+                                                                    kind: ExprKind::Ident("db".into()),
+                                                                    span: sp(153, 154),
+                                                                }),
+                                                                name: "close".into(),
+                                                            },
+                                                            span: sp(155, 156),
+                                                        }),
+                                                        type_args: vec![],
+                                                        args: vec![],
+                                                    },
+                                                    span: sp(157, 158),
+                                                }),
+                                            ],
+                                            span: sp(159, 160),
+                                        }),
+                                        span: sp(161, 162),
+                                    },
+                                    span: sp(163, 164),
+                                },
+                                MatchArm {
+                                    pattern: Pattern::Variant {
+                                        enum_name: Some("Result".into()),
+                                        variant_name: "Err".into(),
+                                        bindings: vec![Pattern::Wildcard(sp(165, 166))],
+                                        span: sp(167, 168),
+                                    },
+                                    body: Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Ident("assert".into()),
+                                                span: sp(169, 170),
+                                            }),
+                                            type_args: vec![],
+                                            args: vec![Expr {
+                                                kind: ExprKind::Bool(false),
+                                                span: sp(171, 172),
+                                            }],
+                                        },
+                                        span: sp(173, 174),
+                                    },
+                                    span: sp(175, 176),
+                                },
+                            ],
+                        },
+                        span: sp(177, 178),
+                    })],
+                span: sp(179, 180),
+            },
+            span: sp(181, 182),
+        };
+
+        let mut checked = empty_checked(Program {
+            items: vec![Item::Test(test_decl)],
+        });
+        checked.needs_sqlite = true;
+        checked.node_types.insert((17, 18), Type::List(Box::new(Type::Str)));
+
+        let c = generate_c(&checked, true);
+        assert!(c.contains("#include <sqlite3.h>"));
+        assert!(c.contains("MnDbConn"));
+        assert!(c.contains("sqlite3_prepare_v2"));
+        assert!(c.contains("sqlite3_bind_text"));
+        assert!(!c.contains("<openssl/ssl.h>"));
+
+        let (code, stdout, _) =
+            compile_and_run_c_with_libs(&c, None, "v03_sqlite", "-O3", true, &["-lsqlite3"]);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] sqlite db memory exec and query"));
+    }
+
+    #[test]
+    fn test_v03_tls_openssl_compile_and_mock() {
+        let test_decl = TestDecl {
+            name: "https tls compile and mock".into(),
+            body: Block {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::With {
+                        overrides: vec![CapOverride {
+                            cap: "Net".into(),
+                            method: "mock".into(),
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Str("https://example.com/api".into()),
+                                    span: sp(1, 2),
+                                },
+                                Expr {
+                                    kind: ExprKind::Str("tls_ok".into()),
+                                    span: sp(3, 4),
+                                },
+                            ],
+                            span: sp(5, 6),
+                        }],
+                        body: Block {
+                            stmts: vec![Stmt::Expr(Expr {
+                                kind: ExprKind::Match {
+                                    scrutinee: Box::new(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Field {
+                                                    base: Box::new(Expr {
+                                                        kind: ExprKind::Ident("Net".into()),
+                                                        span: sp(7, 8),
+                                                    }),
+                                                    name: "http_get".into(),
+                                                },
+                                                span: sp(9, 10),
+                                            }),
+                                            type_args: vec![],
+                                            args: vec![Expr {
+                                                kind: ExprKind::Str(
+                                                    "https://example.com/api".into(),
+                                                ),
+                                                span: sp(11, 12),
+                                            }],
+                                        },
+                                        span: sp(13, 14),
+                                    }),
+                                    arms: vec![
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                enum_name: Some("Result".into()),
+                                                variant_name: "Ok".into(),
+                                                bindings: vec![Pattern::Ident(
+                                                    "b".into(),
+                                                    sp(15, 16),
+                                                )],
+                                                span: sp(17, 18),
+                                            },
+                                            body: Expr {
+                                                kind: ExprKind::Call {
+                                                    callee: Box::new(Expr {
+                                                        kind: ExprKind::Ident("assert_eq".into()),
+                                                        span: sp(19, 20),
+                                                    }),
+                                                    type_args: vec![],
+                                                    args: vec![
+                                                        Expr {
+                                                            kind: ExprKind::Ident("b".into()),
+                                                            span: sp(21, 22),
+                                                        },
+                                                        Expr {
+                                                            kind: ExprKind::Str("tls_ok".into()),
+                                                            span: sp(23, 24),
+                                                        },
+                                                    ],
+                                                },
+                                                span: sp(25, 26),
+                                            },
+                                            span: sp(27, 28),
+                                        },
+                                        MatchArm {
+                                            pattern: Pattern::Variant {
+                                                enum_name: Some("Result".into()),
+                                                variant_name: "Err".into(),
+                                                bindings: vec![Pattern::Wildcard(sp(29, 30))],
+                                                span: sp(31, 32),
+                                            },
+                                            body: Expr {
+                                                kind: ExprKind::Call {
+                                                    callee: Box::new(Expr {
+                                                        kind: ExprKind::Ident("assert".into()),
+                                                        span: sp(33, 34),
+                                                    }),
+                                                    type_args: vec![],
+                                                    args: vec![Expr {
+                                                        kind: ExprKind::Bool(false),
+                                                        span: sp(35, 36),
+                                                    }],
+                                                },
+                                                span: sp(37, 38),
+                                            },
+                                            span: sp(39, 40),
+                                        },
+                                    ],
+                                },
+                                span: sp(41, 42),
+                            })],
+                            span: sp(43, 44),
+                        },
+                    },
+                    span: sp(45, 46),
+                })],
+                span: sp(47, 48),
+            },
+            span: sp(49, 50),
+        };
+
+        let mut checked = empty_checked(Program {
+            items: vec![Item::Test(test_decl)],
+        });
+        checked.needs_tls = true;
+
+        let c = generate_c(&checked, true);
+        assert!(c.contains("#include <openssl/ssl.h>"));
+        assert!(c.contains("#include <openssl/err.h>"));
+        assert!(c.contains("SSL_CTX_new(TLS_client_method())"));
+        assert!(c.contains("SSL_set_tlsext_host_name"));
+        assert!(!c.contains("<sqlite3.h>"));
+
+        let (code, stdout, _) = compile_and_run_c_with_libs(
+            &c,
+            None,
+            "v03_tls",
+            "-O3",
+            true,
+            &["-lssl", "-lcrypto"],
+        );
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] https tls compile and mock"));
     }
 }

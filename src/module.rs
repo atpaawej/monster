@@ -296,7 +296,17 @@ impl ModuleLoader {
         for item in &program.items {
             if let Item::Import(imp) = item {
                 let target_rel = base_dir.join(&imp.path);
-                let Ok(target_canon) = fs::canonicalize(&target_rel) else {
+                let resolved = fs::canonicalize(&target_rel)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .map(|canon| (target_rel.clone(), canon))
+                    .or_else(|| {
+                        crate::pkg::resolve_package_import(&imp.path, base_dir).and_then(|pkg| {
+                            fs::canonicalize(&pkg).ok().map(|canon| (pkg, canon))
+                        })
+                    });
+
+                let Some((resolved_path, target_canon)) = resolved else {
                     self.diags.push(Diagnostic::error(
                         "E0502",
                         "missing-module",
@@ -320,7 +330,7 @@ impl ModuleLoader {
                     continue;
                 }
 
-                let _ = self.load_module(&target_canon, &target_rel);
+                let _ = self.load_module(&target_canon, &resolved_path);
                 import_targets.push(ImportTarget {
                     alias: imp.alias.clone(),
                     canon_path: target_canon,
@@ -434,6 +444,7 @@ fn collect_module_symbols(program: &Program) -> (HashSet<String>, HashSet<String
             Item::ErrorDecl(e) => (&e.name, e.is_pub),
             Item::Trait(t) => (&t.name, t.is_pub),
             Item::Fn(f) => (&f.name, f.is_pub),
+            Item::ExternFn(ef) => (&ef.name, ef.is_pub),
             Item::Import(_) | Item::Impl(_) | Item::Test(_) => continue,
         };
         if is_pub {
@@ -586,6 +597,19 @@ impl<'a> ModuleRewriter<'a> {
                 Item::Impl(imp)
             }
             Item::Fn(f) => Item::Fn(self.rewrite_fn(f, false)),
+            Item::ExternFn(mut ef) => {
+                if let Some(renamed) = self.rename_map.get(&ef.name) {
+                    if ef.c_name.is_none() {
+                        ef.c_name = Some(ef.name.clone());
+                    }
+                    ef.name = renamed.clone();
+                }
+                for p in &mut ef.params {
+                    p.ty = self.rewrite_type_expr(p.ty.clone());
+                }
+                ef.ret_type = ef.ret_type.take().map(|ty| self.rewrite_type_expr(ty));
+                Item::ExternFn(ef)
+            }
             Item::Test(mut t) => {
                 let mut locals = HashSet::new();
                 t.body = self.rewrite_block(t.body, &mut locals);
@@ -663,6 +687,14 @@ impl<'a> ModuleRewriter<'a> {
                     span,
                 }
             }
+            TypeExpr::Fn { params, ret, span } => TypeExpr::Fn {
+                params: params
+                    .into_iter()
+                    .map(|p| self.rewrite_type_expr(p))
+                    .collect(),
+                ret: Box::new(self.rewrite_type_expr(*ret)),
+                span,
+            },
         }
     }
 
@@ -915,6 +947,28 @@ impl<'a> ModuleRewriter<'a> {
             ExprKind::Spawn { expr } => ExprKind::Spawn {
                 expr: Box::new(self.rewrite_expr(*expr, locals)),
             },
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => {
+                let mut closure_locals = locals.clone();
+                let new_params = params
+                    .into_iter()
+                    .map(|mut p| {
+                        p.ty = p.ty.map(|t| self.rewrite_type_expr(t));
+                        closure_locals.insert(p.name.clone());
+                        p
+                    })
+                    .collect();
+                let new_ret_type = ret_type.map(|t| self.rewrite_type_expr(t));
+                let new_body = Box::new(self.rewrite_expr(*body, &closure_locals));
+                ExprKind::Closure {
+                    params: new_params,
+                    ret_type: new_ret_type,
+                    body: new_body,
+                }
+            }
             ExprKind::Block(b) => {
                 let mut body_locals = locals.clone();
                 ExprKind::Block(self.rewrite_block(b, &mut body_locals))
@@ -1277,5 +1331,187 @@ fn use_local(secret: Int) -> Int {
         assert!(!diags.has_errors(), "unexpected diags: {:?}", diags.items);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_program_resolves_package_imports_from_monster_deps() {
+        let dir = temp_dir("pkg_import");
+        let dep_dir = dir.join(".monster/deps/jsonx");
+        fs::create_dir_all(dep_dir.join("src")).unwrap();
+        fs::write(dep_dir.join("src/lib.mon"), "pub fn parse_ok() -> Int { 42 }\n").unwrap();
+        fs::write(dep_dir.join("sub.mon"), "pub fn sub_fn() -> Int { 8 }\n").unwrap();
+
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let main_path = dir.join("src/main.mon");
+        fs::write(
+            &main_path,
+            r#"import "jsonx" as jx
+import "jsonx/sub.mon"
+fn main() -> Int {
+    jx.parse_ok() + sub_fn()
+}
+"#,
+        )
+        .unwrap();
+
+        let (prog, diags) = load_program(&main_path);
+        assert!(!diags.has_errors(), "unexpected diags: {:?}", diags.items);
+        assert!(prog
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Fn(f) if f.name == "jx__parse_ok")));
+        assert!(prog
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Fn(f) if f.name == "sub_fn")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewriter_handles_extern_fn_type_expr_fn_and_closure() {
+        let sp = Span::default();
+        let own_syms: HashSet<String> = ["c_atoi", "helper"].into_iter().map(String::from).collect();
+        let rename_map: HashMap<String, String> = [("c_atoi".to_string(), "c__c_atoi".to_string())]
+            .into_iter()
+            .collect();
+        let mut aliased_imports = HashMap::new();
+        aliased_imports.insert(
+            "m".to_string(),
+            ImportedScope {
+                module_name: "mod.mon".to_string(),
+                pub_syms: ["MyType", "pub_fn"].into_iter().map(String::from).collect(),
+                priv_syms: ["secret_fn"].into_iter().map(String::from).collect(),
+            },
+        );
+        let unaliased_imports = Vec::new();
+        let mut diags = DiagnosticBag::new();
+
+        let mut rewriter = ModuleRewriter {
+            own_syms: &own_syms,
+            rename_map: &rename_map,
+            aliased_imports: &aliased_imports,
+            unaliased_imports: &unaliased_imports,
+            diags: &mut diags,
+        };
+
+        // 1. ExternFn renaming preserves c_name and rewrites param/ret TypeExpr::Fn
+        let ext = Item::ExternFn(ExternFnDecl {
+            is_pub: true,
+            name: "c_atoi".to_string(),
+            c_name: None,
+            params: vec![Param {
+                name: "cb".to_string(),
+                is_mut: false,
+                ty: TypeExpr::Fn {
+                    params: vec![TypeExpr::Named {
+                        name: "m.MyType".to_string(),
+                        args: vec![],
+                        span: sp,
+                    }],
+                    ret: Box::new(TypeExpr::Unit(sp)),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            ret_type: Some(TypeExpr::Named {
+                name: "m.MyType".to_string(),
+                args: vec![],
+                span: sp,
+            }),
+            span: sp,
+        });
+        let rewritten_ext = rewriter.rewrite_item(ext);
+        let Item::ExternFn(ef) = rewritten_ext else {
+            panic!("expected ExternFn");
+        };
+        assert_eq!(ef.name, "c__c_atoi");
+        assert_eq!(ef.c_name.as_deref(), Some("c_atoi"));
+        assert!(matches!(
+            &ef.params[0].ty,
+            TypeExpr::Fn { params, .. }
+                if matches!(&params[0], TypeExpr::Named { name, .. } if name == "m__MyType")
+        ));
+        assert!(matches!(
+            &ef.ret_type,
+            Some(TypeExpr::Named { name, .. }) if name == "m__MyType"
+        ));
+
+        // 2. Closure rewriting rewrites param/ret types and body references while respecting param locals
+        let closure_expr = Expr {
+            kind: ExprKind::Closure {
+                params: vec![
+                    ClosureParam {
+                        name: "x".to_string(),
+                        ty: Some(TypeExpr::Named {
+                            name: "m.MyType".to_string(),
+                            args: vec![],
+                            span: sp,
+                        }),
+                        span: sp,
+                    },
+                    ClosureParam {
+                        name: "pub_fn".to_string(), // shadows name locally
+                        ty: None,
+                        span: sp,
+                    },
+                ],
+                ret_type: Some(TypeExpr::Fn {
+                    params: vec![],
+                    ret: Box::new(TypeExpr::Named {
+                        name: "m.MyType".to_string(),
+                        args: vec![],
+                        span: sp,
+                    }),
+                    span: sp,
+                }),
+                body: Box::new(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Field {
+                                base: Box::new(Expr {
+                                    kind: ExprKind::Ident("m".to_string()),
+                                    span: sp,
+                                }),
+                                name: "pub_fn".to_string(),
+                            },
+                            span: sp,
+                        }),
+                        type_args: vec![],
+                        args: vec![Expr {
+                            kind: ExprKind::Ident("pub_fn".to_string()),
+                            span: sp,
+                        }],
+                    },
+                    span: sp,
+                }),
+            },
+            span: sp,
+        };
+        let locals = HashSet::new();
+        let rewritten_cl = rewriter.rewrite_expr(closure_expr, &locals);
+        let ExprKind::Closure {
+            params,
+            ret_type,
+            body,
+        } = rewritten_cl.kind
+        else {
+            panic!("expected Closure");
+        };
+        assert!(matches!(
+            &params[0].ty,
+            Some(TypeExpr::Named { name, .. }) if name == "m__MyType"
+        ));
+        assert!(matches!(
+            &ret_type,
+            Some(TypeExpr::Fn { ret, .. })
+                if matches!(ret.as_ref(), TypeExpr::Named { name, .. } if name == "m__MyType")
+        ));
+        let ExprKind::Call { callee, args, .. } = body.kind else {
+            panic!("expected Call in closure body");
+        };
+        assert!(matches!(&callee.kind, ExprKind::Ident(s) if s == "m__pub_fn"));
+        assert!(matches!(&args[0].kind, ExprKind::Ident(s) if s == "pub_fn"));
+        assert!(!diags.has_errors());
     }
 }

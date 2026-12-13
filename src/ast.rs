@@ -15,7 +15,18 @@ pub enum Item {
     Trait(TraitDecl),
     Impl(ImplDecl),
     Fn(FnDecl),
+    ExternFn(ExternFnDecl),
     Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFnDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub c_name: Option<String>,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +166,13 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TestDecl {
     pub name: String,
     pub body: Block,
@@ -168,6 +186,11 @@ pub enum TypeExpr {
         args: Vec<TypeExpr>,
         span: Span,
     },
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        span: Span,
+    },
     Unit(Span),
 }
 
@@ -175,6 +198,7 @@ impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
             TypeExpr::Named { span, .. } => *span,
+            TypeExpr::Fn { span, .. } => *span,
             TypeExpr::Unit(span) => *span,
         }
     }
@@ -308,6 +332,11 @@ pub enum ExprKind {
     },
     Spawn {
         expr: Box<Expr>,
+    },
+    Closure {
+        params: Vec<ClosureParam>,
+        ret_type: Option<TypeExpr>,
+        body: Box<Expr>,
     },
     Block(Block),
 }

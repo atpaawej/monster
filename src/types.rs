@@ -11,12 +11,17 @@ pub enum Type {
     Bool,
     Str,
     Unit,
+    DbConn,
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     Task(Box<Type>),
+    Fn {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
     Distinct(String),
     Struct(String),
     GenericStruct(String, Vec<Type>),
@@ -37,12 +42,17 @@ impl Type {
             Type::Bool => "Bool".into(),
             Type::Str => "Str".into(),
             Type::Unit => "Unit".into(),
+            Type::DbConn => "DbConn".into(),
             Type::List(t) => format!("List[{}]", t.display_name()),
             Type::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
             Type::Set(t) => format!("Set[{}]", t.display_name()),
             Type::Option(t) => format!("Option[{}]", t.display_name()),
             Type::Result(ok, err) => format!("Result[{}, {}]", ok.display_name(), err.display_name()),
             Type::Task(t) => format!("Task[{}]", t.display_name()),
+            Type::Fn { params, ret } => {
+                let ps: Vec<String> = params.iter().map(|p| p.display_name()).collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.display_name())
+            }
             Type::Distinct(n) | Type::Struct(n) | Type::Enum(n) | Type::Error(n) | Type::TypeParam(n) => {
                 n.clone()
             }
@@ -101,6 +111,14 @@ pub struct FnSig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFnSig {
+    pub name: String,
+    pub c_name: String,
+    pub params: Vec<(String, Type)>,
+    pub ret: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitInfo {
     pub name: String,
     pub methods: Vec<FnSig>,
@@ -118,6 +136,7 @@ pub struct CheckedProgram {
     /// Methods keyed by `(TypeName, MethodName)`
     pub methods: HashMap<(String, String), FnSig>,
     pub functions: HashMap<String, FnSig>,
+    pub extern_fns: HashMap<String, ExternFnSig>,
     /// Resolved expression / binding / pattern types keyed by `(span.start, span.end)`
     pub node_types: HashMap<(usize, usize), Type>,
     /// Resolved error types for fallible call/expr spans `(span.start, span.end)`
@@ -126,8 +145,13 @@ pub struct CheckedProgram {
     pub generic_calls: HashMap<(usize, usize), Vec<Type>>,
     /// Resolved `(TypeName, MethodName)` for `impl`/`trait` method calls keyed by `(span.start, span.end)`
     pub method_targets: HashMap<(usize, usize), (String, String)>,
+    /// Captured `(var_name, Type)` for closure expressions keyed by `(span.start, span.end)`
+    pub closure_captures: HashMap<(usize, usize), Vec<(String, Type)>>,
     /// Concrete types passed to `Json.encode` or `Json.decode[T]`
     pub json_types: BTreeSet<Type>,
+    pub needs_sqlite: bool,
+    pub needs_tls: bool,
+    pub needs_pthread: bool,
 }
 
 impl CheckedProgram {

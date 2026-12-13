@@ -243,3 +243,44 @@ Tests run deterministically via `monster test <file.mon>`.
 ### 9.5 Deterministic Memory Cleanup & LSP
 - Reference-counted `MnStr` and deterministic scope-exit drops for `Str`, `List`, `Map`, `Set`, and composite structs keep memory usage flat in long-running loops without GC.
 - `monster lsp` runs a JSON-RPC Language Server over stdin/stdout providing live diagnostics (`textDocument/publishDiagnostics`), hover types/contracts (`textDocument/hover`), and formatting (`textDocument/formatting`).
+
+---
+
+## 10. v0.3 Closures, Web Server, SQLite, FFI & Toolchain
+
+### 10.1 Closures & Higher-Order List Operations
+- Closure syntax: `|x| x * 2`, `|a: Int, b: Int| -> Int { return a + b }`, `|| 42`.
+- Function types: `fn(T1, T2) -> Ret`.
+- `List[T]` higher-order methods:
+  - `list.map(f: fn(T) -> U) -> List[U]`
+  - `list.filter(f: fn(T) -> Bool) -> List[T]`
+  - `list.any(f: fn(T) -> Bool) -> Bool`
+  - `list.all(f: fn(T) -> Bool) -> Bool`
+  - `list.each(f: fn(T) -> Unit) -> Unit`
+
+### 10.2 Trusted FFI (`extern fn` behind `uses (Ffi)`)
+- `extern "c_symbol" fn name(arg: Type) -> Ret` declares a C ABI binding.
+- Calling any `extern` function requires `uses (Ffi)`, keeping application business logic free of unguarded FFI.
+
+### 10.3 Built-in HTTP Server & TLS (`Http`, `Net`)
+- Built-in structs:
+  - `HttpReq { method: Str, path: Str, body: Str, headers: Map[Str, Str] }`
+  - `HttpRes { status: Int, body: Str, content_type: Str }`
+- Helpers: `Http.ok(body)`, `Http.json(body)`, `Http.status(code, body)`.
+- Server: `Http.serve(port: Port, handler: fn(HttpReq) -> HttpRes) -> Result[Unit, Str]` and `Http.serve_n(port: Port, max_reqs: Int, handler: fn(HttpReq) -> HttpRes) -> Result[Unit, Str]` (requires `uses (Net)`).
+- `Net.http_get` / `Net.http_post` support both `http://` and `https://` via OpenSSL when linked.
+
+### 10.4 Built-in SQLite Database (`Db`)
+- Requires `uses (Db)`:
+  - `Db.open(path: Str) -> Result[DbConn, Str]`
+  - `Db.memory() -> Result[DbConn, Str]`
+  - `conn.exec(sql: Str, params: List[Str]) -> Result[Int, Str]`
+  - `conn.query(sql: Str, params: List[Str]) -> Result[List[Map[Str, Str]], Str]`
+  - `conn.close() -> Unit`
+- Parameter binding is always parameterized (`sqlite3_bind_text`), preventing SQL injection by construction.
+
+### 10.5 Toolchain & Installer
+- `monster new <name>` / `monster init` — scaffold project + `monster.toml`.
+- `monster add <path|git-url>` / `monster install` — manage `.monster/deps/` and `monster.lock`.
+- `monster doctor` — verify C compiler (`cc`/`gcc`/`clang`), pthreads, SQLite/OpenSSL headers, and `PATH`.
+- `monster upgrade` / `monster uninstall` + `install.sh` (`~/.monster/bin/monster`).

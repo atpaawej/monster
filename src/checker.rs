@@ -1,21 +1,21 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, Block, CapOverride, EnumDecl, ErrorDecl, Expr, ExprKind, FnDecl, ForIter, ImplDecl,
-    Item, MatchArm, Param, Pattern, Program, RefineTarget, Refinement, Stmt, StructDecl,
-    TestDecl, TraitDecl, TypeAliasDecl, TypeExpr, TypeParam, UnaryOp, Variant,
+    BinOp, Block, CapOverride, ClosureParam, EnumDecl, ErrorDecl, Expr, ExprKind, ExternFnDecl,
+    FnDecl, ForIter, ImplDecl, Item, MatchArm, Param, Pattern, Program, RefineTarget, Refinement,
+    Stmt, StructDecl, TestDecl, TraitDecl, TypeAliasDecl, TypeExpr, TypeParam, UnaryOp, Variant,
 };
 use crate::diag::{Diagnostic, DiagnosticBag};
 use crate::span::Span;
 use crate::types::{
-    CheckedProgram, EnumInfo, FnSig, SelfMode, StructInfo, TraitInfo, Type, TypeAliasInfo,
-    VariantInfo,
+    CheckedProgram, EnumInfo, ExternFnSig, FnSig, SelfMode, StructInfo, TraitInfo, Type,
+    TypeAliasInfo, VariantInfo,
 };
 
-const VALID_CAPS: &[&str] = &["Io", "Clock", "Env", "Rand", "Net", "Fs"];
+const VALID_CAPS: &[&str] = &["Io", "Clock", "Env", "Rand", "Net", "Fs", "Ffi", "Db"];
 const BUILTIN_TYPES: &[&str] = &[
-    "Int", "Int32", "Byte", "Float", "Bool", "Str", "Unit", "List", "Map", "Set", "Option",
-    "Result", "Task",
+    "Int", "Int32", "Byte", "Float", "Bool", "Str", "Unit", "DbConn", "HttpReq", "HttpRes",
+    "List", "Map", "Set", "Option", "Result", "Task",
 ];
 const BUILTIN_FNS: &[&str] = &["assert", "assert_eq"];
 
@@ -48,6 +48,14 @@ struct PendingBoundCheck {
     span: Span,
 }
 
+struct ClosureContext {
+    base_scope_idx: usize,
+    captures: Vec<(String, Type)>,
+    captured_names: HashSet<String>,
+    rejected_muts: HashSet<String>,
+    infer_ret: bool,
+}
+
 struct Checker {
     checked: CheckedProgram,
     diags: DiagnosticBag,
@@ -61,6 +69,7 @@ struct Checker {
     in_contract: bool,
     loop_depth: usize,
     scope_depths: Vec<usize>,
+    closure_stack: Vec<ClosureContext>,
     active_type_params: HashMap<String, Option<String>>,
     current_self_type: Option<Type>,
     pending_bound_checks: Vec<PendingBoundCheck>,
@@ -71,6 +80,7 @@ struct Checker {
     raw_traits: HashMap<String, TraitDecl>,
     raw_impls: Vec<ImplDecl>,
     raw_fns: HashMap<String, FnDecl>,
+    raw_extern_fns: HashMap<String, ExternFnDecl>,
     /// Keyed by `(TypeName, MethodName)`: `(impl_type_params, impl_target_type)`
     method_impl_info: HashMap<(String, String), (Vec<(String, Option<String>)>, Type)>,
     /// Keyed by `(TypeName, TraitName)`: impl-level type params for conditional trait impls
@@ -90,11 +100,16 @@ impl Checker {
                 trait_impls: HashSet::new(),
                 methods: HashMap::new(),
                 functions: HashMap::new(),
+                extern_fns: HashMap::new(),
                 node_types: HashMap::new(),
                 node_errors: HashMap::new(),
                 generic_calls: HashMap::new(),
                 method_targets: HashMap::new(),
+                closure_captures: HashMap::new(),
                 json_types: BTreeSet::new(),
+                needs_sqlite: false,
+                needs_tls: false,
+                needs_pthread: false,
             },
             diags: DiagnosticBag::new(),
             scopes: Vec::new(),
@@ -107,6 +122,7 @@ impl Checker {
             in_contract: false,
             loop_depth: 0,
             scope_depths: Vec::new(),
+            closure_stack: Vec::new(),
             active_type_params: HashMap::new(),
             current_self_type: None,
             pending_bound_checks: Vec::new(),
@@ -117,6 +133,7 @@ impl Checker {
             raw_traits: HashMap::new(),
             raw_impls: Vec::new(),
             raw_fns: HashMap::new(),
+            raw_extern_fns: HashMap::new(),
             method_impl_info: HashMap::new(),
             trait_impl_bounds: HashMap::new(),
         }
@@ -150,7 +167,39 @@ impl Checker {
     // Pass 1: Symbol Collection & Type Resolution
     // -------------------------------------------------------------------------
 
+    fn register_builtin_structs(&mut self) {
+        self.checked.structs.insert(
+            "HttpReq".into(),
+            StructInfo {
+                name: "HttpReq".into(),
+                type_params: vec![],
+                fields: vec![
+                    ("method".into(), Type::Str),
+                    ("path".into(), Type::Str),
+                    ("body".into(), Type::Str),
+                    (
+                        "headers".into(),
+                        Type::Map(Box::new(Type::Str), Box::new(Type::Str)),
+                    ),
+                ],
+            },
+        );
+        self.checked.structs.insert(
+            "HttpRes".into(),
+            StructInfo {
+                name: "HttpRes".into(),
+                type_params: vec![],
+                fields: vec![
+                    ("status".into(), Type::Int),
+                    ("body".into(), Type::Str),
+                    ("content_type".into(), Type::Str),
+                ],
+            },
+        );
+    }
+
     fn collect_declarations(&mut self, program: &Program) {
+        self.register_builtin_structs();
         let mut declared_types: HashMap<String, Span> = HashMap::new();
 
         for item in &program.items {
@@ -195,7 +244,9 @@ impl Checker {
                             )
                             .with_hint(format!("choose a name other than `{}`", decl.name)),
                         );
-                    } else if self.raw_fns.contains_key(&decl.name) {
+                    } else if self.raw_fns.contains_key(&decl.name)
+                        || self.raw_extern_fns.contains_key(&decl.name)
+                    {
                         self.diags.push(
                             Diagnostic::error(
                                 "E0101",
@@ -207,6 +258,36 @@ impl Checker {
                         );
                     } else {
                         self.raw_fns.insert(decl.name.clone(), decl.clone());
+                    }
+                }
+                Item::ExternFn(decl) => {
+                    if BUILTIN_FNS.contains(&decl.name.as_str()) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0101",
+                                "duplicate-symbol",
+                                decl.span,
+                                format!("cannot redefine built-in function `{}`", decl.name),
+                            )
+                            .with_hint(format!("choose a name other than `{}`", decl.name)),
+                        );
+                    } else if self.raw_fns.contains_key(&decl.name)
+                        || self.raw_extern_fns.contains_key(&decl.name)
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0101",
+                                "duplicate-symbol",
+                                decl.span,
+                                format!("duplicate function declaration `{}`", decl.name),
+                            )
+                            .with_hint(format!(
+                                "rename or remove the duplicate `extern fn {}`",
+                                decl.name
+                            )),
+                        );
+                    } else {
+                        self.raw_extern_fns.insert(decl.name.clone(), decl.clone());
                     }
                 }
                 Item::Test(_) => {}
@@ -361,6 +442,33 @@ impl Checker {
             );
             self.active_type_params.clear();
             self.checked.functions.insert(decl.name, sig);
+        }
+
+        // Resolve extern function signatures
+        let mut ext_names: Vec<String> = self.raw_extern_fns.keys().cloned().collect();
+        ext_names.sort();
+        for ename in ext_names {
+            let decl = self.raw_extern_fns.get(&ename).unwrap().clone();
+            let sig = self.resolve_fn_sig(
+                &decl.name,
+                Vec::new(),
+                &decl.params,
+                &decl.ret_type,
+                &None,
+                &[],
+                decl.span,
+                false,
+            );
+            let c_name = decl.c_name.unwrap_or_else(|| decl.name.clone());
+            self.checked.extern_fns.insert(
+                decl.name.clone(),
+                ExternFnSig {
+                    name: decl.name,
+                    c_name,
+                    params: sig.params,
+                    ret: sig.ret,
+                },
+            );
         }
 
         // Now that all trait_impls are collected, run all deferred trait-bound checks
@@ -1017,6 +1125,17 @@ impl Checker {
     ) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Fn { params, ret, .. } => {
+                let resolved_params = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr_with_visiting(p, visiting))
+                    .collect();
+                let resolved_ret = self.resolve_type_expr_with_visiting(ret, visiting);
+                Type::Fn {
+                    params: resolved_params,
+                    ret: Box::new(resolved_ret),
+                }
+            }
             TypeExpr::Named { name, args, span } => match name.as_str() {
                 "Self" if self.current_self_type.is_some() => {
                     self.expect_type_arity(name, 0, args.len(), *span);
@@ -1053,6 +1172,18 @@ impl Checker {
                 "Unit" => {
                     self.expect_type_arity(name, 0, args.len(), *span);
                     Type::Unit
+                }
+                "DbConn" => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::DbConn
+                }
+                "HttpReq" => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::Struct("HttpReq".into())
+                }
+                "HttpRes" => {
+                    self.expect_type_arity(name, 0, args.len(), *span);
+                    Type::Struct("HttpRes".into())
                 }
                 "List" => {
                     if self.expect_type_arity(name, 1, args.len(), *span) {
@@ -1598,6 +1729,17 @@ impl Checker {
     }
 
     fn bind_var(&mut self, name: &str, ty: Type, mutable: bool, span: Span) {
+        self.bind_var_with_kind(name, ty, mutable, span, false);
+    }
+
+    fn bind_var_with_kind(
+        &mut self,
+        name: &str,
+        ty: Type,
+        mutable: bool,
+        span: Span,
+        is_param: bool,
+    ) {
         if name != "_" && self.scopes.iter().any(|s| s.contains_key(name)) {
             self.diags.push(
                 Diagnostic::error(
@@ -1621,7 +1763,7 @@ impl Checker {
                     mutable,
                     used: false,
                     span,
-                    is_param: false,
+                    is_param,
                     suppress_unused: name.starts_with('_'),
                     scope_depth: depth,
                 },
@@ -1629,14 +1771,43 @@ impl Checker {
         }
     }
 
-    fn lookup_var(&mut self, name: &str) -> Option<(Type, bool)> {
-        for scope in self.scopes.iter_mut().rev() {
+    fn lookup_var_at(&mut self, name: &str, span: Span) -> Option<(Type, bool)> {
+        let mut found: Option<(usize, Type, bool)> = None;
+        for (idx, scope) in self.scopes.iter_mut().enumerate().rev() {
             if let Some(info) = scope.get_mut(name) {
                 info.used = true;
-                return Some((info.ty.clone(), info.mutable));
+                found = Some((idx, info.ty.clone(), info.mutable));
+                break;
             }
         }
-        None
+        let (found_idx, ty, mutable) = found?;
+        for ctx in self.closure_stack.iter_mut().rev() {
+            if found_idx >= ctx.base_scope_idx {
+                break;
+            }
+            if mutable {
+                if ctx.rejected_muts.insert(name.to_string()) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0204",
+                            "mutable-capture",
+                            span,
+                            format!(
+                                "cannot capture mutable variable `{}` in closure (closures capture values immutably)",
+                                name
+                            ),
+                        )
+                        .with_hint(format!(
+                            "bind an immutable copy before the closure (e.g. `let {}_copy = {}`)",
+                            name, name
+                        )),
+                    );
+                }
+            } else if ctx.captured_names.insert(name.to_string()) {
+                ctx.captures.push((name.to_string(), ty.clone()));
+            }
+        }
+        Some((ty, mutable))
     }
 
     fn lookup_var_scope_depth(&self, name: &str) -> Option<usize> {
@@ -1766,16 +1937,28 @@ impl Checker {
             }
 
             Stmt::Return { value, span } => {
+                let in_infer_closure = self.closure_stack.last().map_or(false, |c| c.infer_ret);
                 let ret_target = self.fn_ret_type.clone();
                 match value {
                     Some(expr) => {
-                        let val_ty = self.check_expr(expr, Some(&ret_target));
-                        self.expect_type(
-                            &val_ty,
-                            &ret_target,
-                            *span,
-                            "return value type does not match function return type",
-                        );
+                        let expected_expr = if ret_target == Type::Unknown {
+                            None
+                        } else {
+                            Some(&ret_target)
+                        };
+                        let val_ty = self.check_expr(expr, expected_expr);
+                        if in_infer_closure && self.fn_ret_type == Type::Unknown {
+                            if val_ty != Type::Unknown {
+                                self.fn_ret_type = val_ty.clone();
+                            }
+                        } else {
+                            self.expect_type(
+                                &val_ty,
+                                &ret_target,
+                                *span,
+                                "return value type does not match function return type",
+                            );
+                        }
                         if self.contains_task_type(&val_ty) {
                             self.diags.push(Diagnostic::error(
                                 "E0405",
@@ -1786,7 +1969,9 @@ impl Checker {
                         }
                     }
                     None => {
-                        if ret_target != Type::Unit && ret_target != Type::Unknown {
+                        if in_infer_closure && self.fn_ret_type == Type::Unknown {
+                            self.fn_ret_type = Type::Unit;
+                        } else if ret_target != Type::Unit && ret_target != Type::Unknown {
                             self.diags.push(
                                 Diagnostic::error(
                                     "E0204",
@@ -1951,7 +2136,7 @@ impl Checker {
     fn check_assign_target(&mut self, target: &Expr, assign_span: Span) -> Type {
         match &target.kind {
             ExprKind::Ident(name) => {
-                if let Some((ty, mutable)) = self.lookup_var(name) {
+                if let Some((ty, mutable)) = self.lookup_var_at(name, target.span) {
                     self.record_node_type(target.span, &ty);
                     if !mutable {
                         self.diags.push(
@@ -2076,7 +2261,7 @@ impl Checker {
     fn verify_mutable_receiver(&mut self, expr: &Expr, method: &str) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some((_, mutable)) = self.lookup_var(name) {
+                if let Some((_, mutable)) = self.lookup_var_at(name, expr.span) {
                     if !mutable {
                         self.diags.push(
                             Diagnostic::error(
@@ -2136,7 +2321,7 @@ impl Checker {
             ExprKind::Unit => Type::Unit,
 
             ExprKind::Ident(name) => {
-                if let Some((ty, _)) = self.lookup_var(name) {
+                if let Some((ty, _)) = self.lookup_var_at(name, expr.span) {
                     ty
                 } else if name == "None" {
                     if let Some(Type::Option(inner)) = expected {
@@ -2453,6 +2638,7 @@ impl Checker {
             }
 
             ExprKind::Scope { body } => {
+                self.checked.needs_pthread = true;
                 let entry_depth = self.scopes.len();
                 self.scope_depths.push(entry_depth);
                 let (body_ty, body_out) = self.check_block(body, expected);
@@ -2473,6 +2659,7 @@ impl Checker {
             }
 
             ExprKind::Spawn { expr: inner } => {
+                self.checked.needs_pthread = true;
                 if self.scope_depths.is_empty() {
                     self.diags.push(
                         Diagnostic::error(
@@ -2492,6 +2679,12 @@ impl Checker {
                 Type::Task(Box::new(inner_ty))
             }
 
+            ExprKind::Closure {
+                params,
+                ret_type,
+                body,
+            } => self.check_closure_expr(params, ret_type, body, expr.span, expected),
+
             ExprKind::Block(block) => {
                 let (ty, b_out) = self.check_block(block, expected);
                 outcome.diverges = b_out.diverges;
@@ -2501,6 +2694,173 @@ impl Checker {
 
         self.record_node_type(expr.span, &ty);
         (ty, outcome)
+    }
+
+    fn check_closure_expr(
+        &mut self,
+        params: &[ClosureParam],
+        ret_type: &Option<TypeExpr>,
+        body: &Expr,
+        closure_span: Span,
+        expected: Option<&Type>,
+    ) -> Type {
+        let (exp_params_opt, exp_ret_opt) = match expected {
+            Some(Type::Fn { params: ep, ret: er }) => (Some(ep.as_slice()), Some(er.as_ref())),
+            _ => (None, None),
+        };
+
+        let mut param_types = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let p_ty = if let Some(te) = &p.ty {
+                let t = self.resolve_type_expr(te);
+                self.flush_bound_checks();
+                t
+            } else if let Some(ep) = exp_params_opt {
+                if ep.len() == params.len() && ep[i] != Type::Unknown {
+                    ep[i].clone()
+                } else {
+                    if ep.len() == params.len() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0204",
+                                "cannot-infer-type",
+                                p.span,
+                                format!("cannot infer type of closure parameter `{}`", p.name),
+                            )
+                            .with_hint(format!(
+                                "add a type annotation, e.g. `|{}: Int| ...`",
+                                p.name
+                            )),
+                        );
+                    }
+                    Type::Unknown
+                }
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0204",
+                        "cannot-infer-type",
+                        p.span,
+                        format!("cannot infer type of closure parameter `{}`", p.name),
+                    )
+                    .with_hint(format!(
+                        "add a type annotation, e.g. `|{}: Int| ...`",
+                        p.name
+                    )),
+                );
+                Type::Unknown
+            };
+            self.record_node_type(p.span, &p_ty);
+            param_types.push(p_ty);
+        }
+
+        let (annot_ret, infer_ret, body_expected) = match ret_type {
+            Some(te) => {
+                let rt = self.resolve_type_expr(te);
+                self.flush_bound_checks();
+                (Some(rt.clone()), false, Some(rt))
+            }
+            None => match exp_ret_opt {
+                Some(er) if *er != Type::Unknown => (None, false, Some(er.clone())),
+                _ => (None, true, None),
+            },
+        };
+
+        let saved_fn_ret = std::mem::replace(
+            &mut self.fn_ret_type,
+            body_expected.clone().unwrap_or(Type::Unknown),
+        );
+        let saved_fn_err = self.fn_err_type.take();
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_scope_depths = std::mem::take(&mut self.scope_depths);
+
+        let base_scope_idx = self.scopes.len();
+        self.closure_stack.push(ClosureContext {
+            base_scope_idx,
+            captures: Vec::new(),
+            captured_names: HashSet::new(),
+            rejected_muts: HashSet::new(),
+            infer_ret,
+        });
+        self.push_scope();
+
+        let mut seen_params = HashSet::new();
+        for (p, p_ty) in params.iter().zip(param_types.iter()) {
+            if p.name != "_" && !seen_params.insert(p.name.clone()) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0101",
+                        "duplicate-symbol",
+                        p.span,
+                        format!("duplicate parameter `{}` in closure", p.name),
+                    )
+                    .with_hint("each closure parameter must have a unique name"),
+                );
+                continue;
+            }
+            self.bind_var_with_kind(&p.name, p_ty.clone(), false, p.span, true);
+        }
+
+        let (body_ty, body_out) =
+            self.check_expr_with_outcome(body, body_expected.as_ref(), false);
+
+        self.pop_scope();
+        let ctx = self.closure_stack.pop().unwrap();
+        self.checked
+            .closure_captures
+            .insert(Self::span_key(closure_span), ctx.captures);
+
+        let inferred_from_returns = std::mem::replace(&mut self.fn_ret_type, saved_fn_ret);
+        self.fn_err_type = saved_fn_err;
+        self.loop_depth = saved_loop_depth;
+        self.scope_depths = saved_scope_depths;
+
+        let final_ret = if let Some(rt) = annot_ret {
+            if !body_out.diverges {
+                self.expect_type(
+                    &body_ty,
+                    &rt,
+                    body.span,
+                    "closure body type does not match declared return type",
+                );
+            }
+            if rt != Type::Unknown {
+                rt
+            } else {
+                body_ty
+            }
+        } else if let Some(exp_r) = body_expected {
+            if !body_out.diverges {
+                self.expect_type(
+                    &body_ty,
+                    &exp_r,
+                    body.span,
+                    "closure body type does not match expected return type",
+                );
+            }
+            exp_r
+        } else if body_out.diverges {
+            if inferred_from_returns != Type::Unknown {
+                inferred_from_returns
+            } else {
+                Type::Unit
+            }
+        } else if inferred_from_returns != Type::Unknown {
+            self.expect_type(
+                &body_ty,
+                &inferred_from_returns,
+                body.span,
+                "closure body type does not match `return` type",
+            );
+            inferred_from_returns
+        } else {
+            body_ty
+        };
+
+        Type::Fn {
+            params: param_types,
+            ret: Box::new(final_ret),
+        }
     }
 
     fn check_struct_lit(
@@ -3039,6 +3399,17 @@ impl Checker {
                         }
                         self.check_refined_constructor(name, args, call_span)
                     }
+                    _ if self.is_var_in_scope(name) => {
+                        let (var_ty, _) = self.lookup_var_at(name, callee.span).unwrap();
+                        self.record_node_type(callee.span, &var_ty);
+                        return self.check_fn_value_call(
+                            &var_ty,
+                            callee.span,
+                            type_args,
+                            args,
+                            call_span,
+                        );
+                    }
                     _ if self.checked.functions.contains_key(name) => {
                         let sig = self.checked.functions.get(name).unwrap().clone();
                         self.check_sig_call(
@@ -3051,6 +3422,31 @@ impl Checker {
                             expected,
                             in_error_handler,
                         )
+                    }
+                    _ if self.checked.extern_fns.contains_key(name) => {
+                        let sig = self.checked.extern_fns.get(name).unwrap().clone();
+                        if !type_args.is_empty() {
+                            self.expect_type_arity(&sig.name, 0, type_args.len(), call_span);
+                        }
+                        self.require_capability(
+                            "Ffi",
+                            call_span,
+                            &format!("calling extern function `{}` requires capability `Ffi`", sig.name),
+                        );
+                        if self.expect_arg_count(&sig.name, sig.params.len(), args.len(), call_span) {
+                            for (arg, (pname, pty)) in args.iter().zip(sig.params.iter()) {
+                                let arg_ty = self.check_expr(arg, Some(pty));
+                                self.expect_type(
+                                    &arg_ty,
+                                    pty,
+                                    arg.span,
+                                    &format!("argument `{}` to `{}` has wrong type", pname, sig.name),
+                                );
+                            }
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        sig.ret
                     }
                     _ => {
                         self.check_args_fallback(args);
@@ -3104,13 +3500,51 @@ impl Checker {
             }
 
             _ => {
-                self.check_expr(callee, None);
+                let callee_ty = self.check_expr(callee, None);
+                self.check_fn_value_call(&callee_ty, callee.span, type_args, args, call_span)
+            }
+        }
+    }
+
+    fn check_fn_value_call(
+        &mut self,
+        callee_ty: &Type,
+        callee_span: Span,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        call_span: Span,
+    ) -> Type {
+        match callee_ty {
+            Type::Fn { params, ret } => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity("function", 0, type_args.len(), call_span);
+                }
+                if self.expect_arg_count("function", params.len(), args.len(), call_span) {
+                    for (i, (arg, pty)) in args.iter().zip(params.iter()).enumerate() {
+                        let arg_ty = self.check_expr(arg, Some(pty));
+                        self.expect_type(
+                            &arg_ty,
+                            pty,
+                            arg.span,
+                            &format!("argument {} to function value has wrong type", i + 1),
+                        );
+                    }
+                } else {
+                    self.check_args_fallback(args);
+                }
+                ret.as_ref().clone()
+            }
+            Type::Unknown => {
+                self.check_args_fallback(args);
+                Type::Unknown
+            }
+            other => {
                 self.check_args_fallback(args);
                 self.diags.push(Diagnostic::error(
                     "E0204",
                     "not-callable",
-                    callee.span,
-                    "expression is not callable",
+                    callee_span,
+                    format!("expression of type `{}` is not callable", other.display_name()),
                 ));
                 Type::Unknown
             }
@@ -3637,6 +4071,7 @@ impl Checker {
                             call_span,
                             "`Net.http_get` requires capability `Net`",
                         );
+                        self.checked.needs_tls = true;
                         if self.expect_arg_count("Net.http_get", 1, args.len(), call_span) {
                             let ty = self.check_expr(&args[0], Some(&Type::Str));
                             self.expect_type(
@@ -3656,6 +4091,7 @@ impl Checker {
                             call_span,
                             "`Net.http_post` requires capability `Net`",
                         );
+                        self.checked.needs_tls = true;
                         if self.expect_arg_count("Net.http_post", 2, args.len(), call_span) {
                             let t0 = self.check_expr(&args[0], Some(&Type::Str));
                             self.expect_type(
@@ -3683,6 +4119,180 @@ impl Checker {
                             "unknown-method",
                             call_span,
                             format!("`Net` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
+                }
+            }
+
+            "Http" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Http.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "ok" => {
+                        if self.expect_arg_count("Http.ok", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Http.ok` expects body `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Struct("HttpRes".into()))
+                    }
+                    "json" => {
+                        if self.expect_arg_count("Http.json", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Http.json` expects body `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Struct("HttpRes".into()))
+                    }
+                    "status" => {
+                        if self.expect_arg_count("Http.status", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Int));
+                            self.expect_type(
+                                &t0,
+                                &Type::Int,
+                                args[0].span,
+                                "`Http.status` code must be `Int`",
+                            );
+                            let t1 = self.check_expr(&args[1], Some(&Type::Str));
+                            self.expect_type(
+                                &t1,
+                                &Type::Str,
+                                args[1].span,
+                                "`Http.status` body must be `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Struct("HttpRes".into()))
+                    }
+                    "serve" => {
+                        self.require_capability(
+                            "Net",
+                            call_span,
+                            "`Http.serve` requires capability `Net`",
+                        );
+                        if self.expect_arg_count("Http.serve", 2, args.len(), call_span) {
+                            self.check_http_port_arg(&args[0], "Http.serve");
+                            let handler_expected = Type::Fn {
+                                params: vec![Type::Struct("HttpReq".into())],
+                                ret: Box::new(Type::Struct("HttpRes".into())),
+                            };
+                            let h_ty = self.check_expr(&args[1], Some(&handler_expected));
+                            self.expect_type(
+                                &h_ty,
+                                &handler_expected,
+                                args[1].span,
+                                "`Http.serve` handler must have type `fn(HttpReq) -> HttpRes`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Unit), Box::new(Type::Str)))
+                    }
+                    "serve_n" => {
+                        self.require_capability(
+                            "Net",
+                            call_span,
+                            "`Http.serve_n` requires capability `Net`",
+                        );
+                        if self.expect_arg_count("Http.serve_n", 3, args.len(), call_span) {
+                            self.check_http_port_arg(&args[0], "Http.serve_n");
+                            let n_ty = self.check_expr(&args[1], Some(&Type::Int));
+                            self.expect_type(
+                                &n_ty,
+                                &Type::Int,
+                                args[1].span,
+                                "`Http.serve_n` max_reqs must be `Int`",
+                            );
+                            let handler_expected = Type::Fn {
+                                params: vec![Type::Struct("HttpReq".into())],
+                                ret: Box::new(Type::Struct("HttpRes".into())),
+                            };
+                            let h_ty = self.check_expr(&args[2], Some(&handler_expected));
+                            self.expect_type(
+                                &h_ty,
+                                &handler_expected,
+                                args[2].span,
+                                "`Http.serve_n` handler must have type `fn(HttpReq) -> HttpRes`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::Unit), Box::new(Type::Str)))
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Http` has no method `{}`", method),
+                        ));
+                        Some(Type::Unknown)
+                    }
+                }
+            }
+
+            "Db" => {
+                self.record_node_type(ns_span, &Type::Unit);
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("Db.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "open" => {
+                        self.require_capability(
+                            "Db",
+                            call_span,
+                            "`Db.open` requires capability `Db`",
+                        );
+                        self.checked.needs_sqlite = true;
+                        if self.expect_arg_count("Db.open", 1, args.len(), call_span) {
+                            let ty = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &ty,
+                                &Type::Str,
+                                args[0].span,
+                                "`Db.open` expects path `Str`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::DbConn), Box::new(Type::Str)))
+                    }
+                    "memory" => {
+                        self.require_capability(
+                            "Db",
+                            call_span,
+                            "`Db.memory` requires capability `Db`",
+                        );
+                        self.checked.needs_sqlite = true;
+                        if !self.expect_arg_count("Db.memory", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Some(Type::Result(Box::new(Type::DbConn), Box::new(Type::Str)))
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`Db` has no method `{}`", method),
                         ));
                         Some(Type::Unknown)
                     }
@@ -4767,6 +5377,22 @@ impl Checker {
         }
     }
 
+    fn check_http_port_arg(&mut self, arg: &Expr, fn_name: &str) {
+        let port_ty = self.check_expr(arg, Some(&Type::Int));
+        if port_ty != Type::Unknown && self.checked.resolve_base_type(&port_ty) != Type::Int {
+            self.diags.push(Diagnostic::error(
+                "E0204",
+                "type-mismatch",
+                arg.span,
+                format!(
+                    "`{}` port must be `Int` or a `distinct Int` type (e.g. `Port`), found `{}`",
+                    fn_name,
+                    port_ty.display_name()
+                ),
+            ));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_check_impl_associated_call(
         &mut self,
@@ -5144,6 +5770,141 @@ impl Checker {
                     }
                     Type::Unit
                 }
+                "map" => {
+                    let explicit_u = if !type_args.is_empty() {
+                        if self.expect_type_arity("List.map", 1, type_args.len(), call_span) {
+                            let u = self.resolve_type_expr(&type_args[0]);
+                            self.flush_bound_checks();
+                            Some(u)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let u_hint = explicit_u.or_else(|| match expected {
+                        Some(Type::List(u)) => Some(u.as_ref().clone()),
+                        _ => None,
+                    });
+                    if self.expect_arg_count("List.map", 1, args.len(), call_span) {
+                        let fn_expected = Type::Fn {
+                            params: vec![inner.as_ref().clone()],
+                            ret: Box::new(u_hint.clone().unwrap_or(Type::Unknown)),
+                        };
+                        let f_ty = self.check_expr(&args[0], Some(&fn_expected));
+                        match f_ty {
+                            Type::Fn { params, ret } => {
+                                if params.len() != 1 || !self.types_compatible(&params[0], inner) {
+                                    self.expect_type(
+                                        &Type::Fn {
+                                            params,
+                                            ret: ret.clone(),
+                                        },
+                                        &fn_expected,
+                                        args[0].span,
+                                        "`List.map` callback type mismatch",
+                                    );
+                                }
+                                let out_elem = if let Some(ref uh) = u_hint {
+                                    self.expect_type(
+                                        &ret,
+                                        uh,
+                                        args[0].span,
+                                        "`List.map` callback return type mismatch",
+                                    );
+                                    if *uh != Type::Unknown {
+                                        uh.clone()
+                                    } else {
+                                        *ret
+                                    }
+                                } else {
+                                    *ret
+                                };
+                                Type::List(Box::new(out_elem))
+                            }
+                            Type::Unknown => Type::List(Box::new(u_hint.unwrap_or(Type::Unknown))),
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "type-mismatch",
+                                    args[0].span,
+                                    format!(
+                                        "`List.map` expects a function `fn({}) -> ...`, found `{}`",
+                                        inner.display_name(),
+                                        other.display_name()
+                                    ),
+                                ));
+                                Type::List(Box::new(u_hint.unwrap_or(Type::Unknown)))
+                            }
+                        }
+                    } else {
+                        self.check_args_fallback(args);
+                        Type::List(Box::new(u_hint.unwrap_or(Type::Unknown)))
+                    }
+                }
+                "filter" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("List.filter", 0, type_args.len(), call_span);
+                    }
+                    if self.expect_arg_count("List.filter", 1, args.len(), call_span) {
+                        let fn_expected = Type::Fn {
+                            params: vec![inner.as_ref().clone()],
+                            ret: Box::new(Type::Bool),
+                        };
+                        let f_ty = self.check_expr(&args[0], Some(&fn_expected));
+                        self.expect_type(
+                            &f_ty,
+                            &fn_expected,
+                            args[0].span,
+                            "`List.filter` expects predicate `fn(T) -> Bool`",
+                        );
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::List(inner.clone())
+                }
+                "any" | "all" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity(&format!("List.{}", method), 0, type_args.len(), call_span);
+                    }
+                    if self.expect_arg_count(&format!("List.{}", method), 1, args.len(), call_span) {
+                        let fn_expected = Type::Fn {
+                            params: vec![inner.as_ref().clone()],
+                            ret: Box::new(Type::Bool),
+                        };
+                        let f_ty = self.check_expr(&args[0], Some(&fn_expected));
+                        self.expect_type(
+                            &f_ty,
+                            &fn_expected,
+                            args[0].span,
+                            &format!("`List.{}` expects predicate `fn(T) -> Bool`", method),
+                        );
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Bool
+                }
+                "each" => {
+                    if !type_args.is_empty() {
+                        self.expect_type_arity("List.each", 0, type_args.len(), call_span);
+                    }
+                    if self.expect_arg_count("List.each", 1, args.len(), call_span) {
+                        let fn_expected = Type::Fn {
+                            params: vec![inner.as_ref().clone()],
+                            ret: Box::new(Type::Unit),
+                        };
+                        let f_ty = self.check_expr(&args[0], Some(&fn_expected));
+                        self.expect_type(
+                            &f_ty,
+                            &fn_expected,
+                            args[0].span,
+                            "`List.each` expects callback `fn(T) -> Unit`",
+                        );
+                    } else {
+                        self.check_args_fallback(args);
+                    }
+                    Type::Unit
+                }
                 _ => {
                     self.check_args_fallback(args);
                     self.diags.push(Diagnostic::error(
@@ -5155,6 +5916,98 @@ impl Checker {
                     Type::Unknown
                 }
             },
+
+            Type::DbConn => {
+                if !type_args.is_empty() {
+                    self.expect_type_arity(&format!("DbConn.{}", method), 0, type_args.len(), call_span);
+                }
+                match method {
+                    "exec" => {
+                        self.require_capability(
+                            "Db",
+                            call_span,
+                            "`DbConn.exec` requires capability `Db`",
+                        );
+                        self.checked.needs_sqlite = true;
+                        let params_expected = Type::List(Box::new(Type::Str));
+                        if self.expect_arg_count("DbConn.exec", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`DbConn.exec` sql must be `Str`",
+                            );
+                            let t1 = self.check_expr(&args[1], Some(&params_expected));
+                            self.expect_type(
+                                &t1,
+                                &params_expected,
+                                args[1].span,
+                                "`DbConn.exec` params must be `List[Str]`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Result(Box::new(Type::Int), Box::new(Type::Str))
+                    }
+                    "query" => {
+                        self.require_capability(
+                            "Db",
+                            call_span,
+                            "`DbConn.query` requires capability `Db`",
+                        );
+                        self.checked.needs_sqlite = true;
+                        let params_expected = Type::List(Box::new(Type::Str));
+                        if self.expect_arg_count("DbConn.query", 2, args.len(), call_span) {
+                            let t0 = self.check_expr(&args[0], Some(&Type::Str));
+                            self.expect_type(
+                                &t0,
+                                &Type::Str,
+                                args[0].span,
+                                "`DbConn.query` sql must be `Str`",
+                            );
+                            let t1 = self.check_expr(&args[1], Some(&params_expected));
+                            self.expect_type(
+                                &t1,
+                                &params_expected,
+                                args[1].span,
+                                "`DbConn.query` params must be `List[Str]`",
+                            );
+                        } else {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Result(
+                            Box::new(Type::List(Box::new(Type::Map(
+                                Box::new(Type::Str),
+                                Box::new(Type::Str),
+                            )))),
+                            Box::new(Type::Str),
+                        )
+                    }
+                    "close" => {
+                        self.require_capability(
+                            "Db",
+                            call_span,
+                            "`DbConn.close` requires capability `Db`",
+                        );
+                        self.checked.needs_sqlite = true;
+                        if !self.expect_arg_count("DbConn.close", 0, args.len(), call_span) {
+                            self.check_args_fallback(args);
+                        }
+                        Type::Unit
+                    }
+                    _ => {
+                        self.check_args_fallback(args);
+                        self.diags.push(Diagnostic::error(
+                            "E0102",
+                            "unknown-method",
+                            call_span,
+                            format!("`DbConn` has no method `{}`", method),
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
 
             Type::Map(k, v) => {
                 if !type_args.is_empty() {
@@ -5572,6 +6425,17 @@ impl Checker {
                     in_error_handler,
                 )
                 .unwrap_or_else(|| {
+                    if let Some(field_ty) = self.lookup_struct_field_type(other, method) {
+                        if matches!(field_ty, Type::Fn { .. } | Type::Unknown) {
+                            return self.check_fn_value_call(
+                                &field_ty,
+                                call_span,
+                                type_args,
+                                args,
+                                call_span,
+                            );
+                        }
+                    }
                     self.check_args_fallback(args);
                     self.diags.push(Diagnostic::error(
                         "E0204",
@@ -5581,6 +6445,29 @@ impl Checker {
                     ));
                     Type::Unknown
                 }),
+        }
+    }
+
+    fn lookup_struct_field_type(&self, ty: &Type, field_name: &str) -> Option<Type> {
+        match ty {
+            Type::Struct(sname) => self.checked.structs.get(sname).and_then(|info| {
+                info.fields
+                    .iter()
+                    .find(|(n, _)| n == field_name)
+                    .map(|(_, t)| t.clone())
+            }),
+            Type::GenericStruct(sname, type_args) => {
+                self.checked.structs.get(sname).and_then(|info| {
+                    info.fields
+                        .iter()
+                        .find(|(n, _)| n == field_name)
+                        .map(|(_, t)| {
+                            let subst = Self::build_subst(&info.type_params, type_args);
+                            Self::subst_type(t, &subst)
+                        })
+                })
+            }
+            _ => None,
         }
     }
 
@@ -6866,6 +7753,10 @@ impl Checker {
                 Box::new(Self::subst_type(ok, subst)),
                 Box::new(Self::subst_type(err, subst)),
             ),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params.iter().map(|p| Self::subst_type(p, subst)).collect(),
+                ret: Box::new(Self::subst_type(ret, subst)),
+            },
             Type::GenericStruct(name, args) => Type::GenericStruct(
                 name.clone(),
                 args.iter().map(|a| Self::subst_type(a, subst)).collect(),
@@ -6886,6 +7777,10 @@ impl Checker {
             }
             Type::Map(k, v) | Type::Result(k, v) => {
                 Self::has_unresolved_type_param(k) || Self::has_unresolved_type_param(v)
+            }
+            Type::Fn { params, ret } => {
+                params.iter().any(Self::has_unresolved_type_param)
+                    || Self::has_unresolved_type_param(ret)
             }
             Type::GenericStruct(_, args) | Type::GenericEnum(_, args) => {
                 args.iter().any(Self::has_unresolved_type_param)
@@ -6915,6 +7810,14 @@ impl Checker {
             (Type::Result(po, pe), Type::Result(ao, ae)) => {
                 self.unify_type(po, ao, subst);
                 self.unify_type(pe, ae, subst);
+            }
+            (Type::Fn { params: pp, ret: pr }, Type::Fn { params: ap, ret: ar })
+                if pp.len() == ap.len() =>
+            {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    self.unify_type(p, a, subst);
+                }
+                self.unify_type(pr, ar, subst);
             }
             (Type::GenericStruct(pn, pa), Type::GenericStruct(an, aa))
             | (Type::GenericEnum(pn, pa), Type::GenericEnum(an, aa))
@@ -7001,6 +7904,8 @@ impl Checker {
             | Type::Error(_)
             | Type::Result(_, _)
             | Type::Set(_)
+            | Type::DbConn
+            | Type::Fn { .. }
             | Type::Unit
             | Type::Unknown => false,
         }
@@ -7083,6 +7988,14 @@ impl Checker {
             }
             (Type::Result(a1, a2), Type::Result(b1, b2)) => {
                 self.types_compatible(a1, b1) && self.types_compatible(a2, b2)
+            }
+            (Type::Fn { params: ap, ret: ar }, Type::Fn { params: bp, ret: br }) => {
+                ap.len() == bp.len()
+                    && ap
+                        .iter()
+                        .zip(bp.iter())
+                        .all(|(a, b)| self.types_compatible(a, b))
+                    && self.types_compatible(ar, br)
             }
             (Type::GenericStruct(na, aa), Type::GenericStruct(nb, ab))
             | (Type::GenericEnum(na, aa), Type::GenericEnum(nb, ab)) => {
@@ -9449,6 +10362,9 @@ mod tests {
         assert_eq!(diags.items.len(), 1, "expected 1 E0401 error, got {:?}", diags.items);
         assert!(has_code(&diags, "E0401"));
         assert!(checked.json_types.contains(&Type::Struct("Config".into())));
+        assert!(checked.needs_tls);
+        assert!(!checked.needs_sqlite);
+        assert!(!checked.needs_pthread);
     }
 
     #[test]
@@ -9565,9 +10481,10 @@ mod tests {
                 ),
             ],
         };
-        let (_, diags) = check(&prog);
+        let (checked, diags) = check(&prog);
         assert!(has_code(&diags, "E0404"));
         assert!(diags.items.iter().filter(|d| d.code == "E0405").count() >= 3);
+        assert!(checked.needs_pthread);
     }
 
     #[test]
@@ -9852,5 +10769,921 @@ mod tests {
             checked.method_targets.get(&Checker::span_key(sp(38))),
             Some(&("Box".to_string(), "get".to_string()))
         );
+    }
+
+    #[test]
+    fn test_v03_closures_inference_captures_and_calls() {
+        let prog = Program {
+            items: vec![
+                // Struct holding a function field
+                Item::Struct(StructDecl {
+                    is_pub: false,
+                    name: "Handler".into(),
+                    type_params: vec![],
+                    fields: vec![Field {
+                        name: "cb".into(),
+                        ty: TypeExpr::Fn {
+                            params: vec![te("Int", 1)],
+                            ret: Box::new(te("Int", 2)),
+                            span: sp(3),
+                        },
+                        span: sp(4),
+                    }],
+                    span: sp(5),
+                }),
+                // Valid closures: zero-arg, explicit, inferred, capture immutable, nested capture, direct call
+                simple_fn(
+                    "closures_ok",
+                    vec![],
+                    Some(te("Int", 10)),
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "factor".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(ExprKind::Int(10), 11),
+                            span: sp(12),
+                        },
+                        Stmt::Let {
+                            name: "zero".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Closure {
+                                    params: vec![],
+                                    ret_type: None,
+                                    body: Box::new(e(ExprKind::Int(42), 13)),
+                                },
+                                14,
+                            ),
+                            span: sp(15),
+                        },
+                        Stmt::Let {
+                            name: "add".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Closure {
+                                    params: vec![
+                                        ClosureParam {
+                                            name: "a".into(),
+                                            ty: Some(te("Int", 16)),
+                                            span: sp(17),
+                                        },
+                                        ClosureParam {
+                                            name: "b".into(),
+                                            ty: Some(te("Int", 18)),
+                                            span: sp(19),
+                                        },
+                                    ],
+                                    ret_type: Some(te("Int", 20)),
+                                    body: Box::new(e(
+                                        ExprKind::Block(Block {
+                                            stmts: vec![Stmt::Return {
+                                                value: Some(bin(
+                                                    BinOp::Add,
+                                                    ident("a", 21),
+                                                    ident("b", 22),
+                                                    23,
+                                                )),
+                                                span: sp(24),
+                                            }],
+                                            span: sp(25),
+                                        }),
+                                        26,
+                                    )),
+                                },
+                                27,
+                            ),
+                            span: sp(28),
+                        },
+                        Stmt::Let {
+                            name: "scaled".into(),
+                            mutable: false,
+                            ty: Some(TypeExpr::Fn {
+                                params: vec![te("Int", 29)],
+                                ret: Box::new(te("Int", 30)),
+                                span: sp(31),
+                            }),
+                            value: e(
+                                ExprKind::Closure {
+                                    params: vec![ClosureParam {
+                                        name: "x".into(),
+                                        ty: None,
+                                        span: sp(32),
+                                    }],
+                                    ret_type: None,
+                                    body: Box::new(bin(
+                                        BinOp::Mul,
+                                        ident("x", 33),
+                                        ident("factor", 34),
+                                        35,
+                                    )),
+                                },
+                                36,
+                            ),
+                            span: sp(37),
+                        },
+                        Stmt::Let {
+                            name: "h".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::StructLit {
+                                    name: "Handler".into(),
+                                    type_args: vec![],
+                                    fields: vec![("cb".into(), ident("scaled", 38))],
+                                },
+                                39,
+                            ),
+                            span: sp(40),
+                        },
+                        Stmt::Return {
+                            value: Some(bin(
+                                BinOp::Add,
+                                call(ident("zero", 41), vec![], 42),
+                                bin(
+                                    BinOp::Add,
+                                    call(
+                                        ident("add", 43),
+                                        vec![e(ExprKind::Int(1), 44), e(ExprKind::Int(2), 45)],
+                                        46,
+                                    ),
+                                    call(
+                                        field(ident("h", 47), "cb", 48),
+                                        vec![e(ExprKind::Int(3), 49)],
+                                        50,
+                                    ),
+                                    51,
+                                ),
+                                52,
+                            )),
+                            span: sp(53),
+                        },
+                    ],
+                    54,
+                ),
+                // Mut capture rejected (E0204), uninferred closure param rejected (E0204)
+                simple_fn(
+                    "closures_bad",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "count".into(),
+                            mutable: true,
+                            ty: None,
+                            value: e(ExprKind::Int(0), 60),
+                            span: sp(61),
+                        },
+                        Stmt::Let {
+                            name: "_bad_mut".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Closure {
+                                    params: vec![],
+                                    ret_type: None,
+                                    body: Box::new(ident("count", 62)),
+                                },
+                                63,
+                            ),
+                            span: sp(64),
+                        },
+                        Stmt::Let {
+                            name: "_bad_infer".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::Closure {
+                                    params: vec![ClosureParam {
+                                        name: "z".into(),
+                                        ty: None,
+                                        span: sp(65),
+                                    }],
+                                    ret_type: None,
+                                    body: Box::new(ident("z", 66)),
+                                },
+                                67,
+                            ),
+                            span: sp(68),
+                        },
+                    ],
+                    69,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 2, "expected 2 E0204 errors, got {:?}", diags.items);
+        assert!(diags.items.iter().all(|d| d.code == "E0204"));
+        assert!(diags
+            .items
+            .iter()
+            .any(|d| d.message.contains("closures capture values immutably")));
+        // `factor` captured by `scaled` closure at sp(36)
+        assert_eq!(
+            checked.closure_captures.get(&Checker::span_key(sp(36))),
+            Some(&vec![("factor".to_string(), Type::Int)])
+        );
+        // `zero` at sp(14) has no captures
+        assert_eq!(
+            checked.closure_captures.get(&Checker::span_key(sp(14))),
+            Some(&vec![])
+        );
+    }
+
+    #[test]
+    fn test_v03_list_higher_order_map_filter_any_all_each() {
+        let prog = Program {
+            items: vec![
+                simple_fn(
+                    "list_ho_ok",
+                    vec![],
+                    Some(te("Bool", 1)),
+                    None,
+                    vec!["Io"],
+                    vec![
+                        Stmt::Let {
+                            name: "nums".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(
+                                ExprKind::List(vec![
+                                    e(ExprKind::Int(1), 2),
+                                    e(ExprKind::Int(2), 3),
+                                    e(ExprKind::Int(3), 4),
+                                ]),
+                                5,
+                            ),
+                            span: sp(6),
+                        },
+                        // nums.map(|x| Int.to_str(x)) -> List[Str]
+                        Stmt::Let {
+                            name: "strs".into(),
+                            mutable: false,
+                            ty: Some(te_generic("List", vec![te("Str", 7)], 8)),
+                            value: call(
+                                field(ident("nums", 9), "map", 10),
+                                vec![e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: None,
+                                            span: sp(11),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(call(
+                                            field(ident("Int", 12), "to_str", 13),
+                                            vec![ident("x", 14)],
+                                            15,
+                                        )),
+                                    },
+                                    16,
+                                )],
+                                17,
+                            ),
+                            span: sp(18),
+                        },
+                        // nums.map(|x| { return x * 2 }) -> List[Int] without type annotation
+                        Stmt::Let {
+                            name: "doubled".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("nums", 19), "map", 20),
+                                vec![e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: None,
+                                            span: sp(21),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(e(
+                                            ExprKind::Block(Block {
+                                                stmts: vec![Stmt::Return {
+                                                    value: Some(bin(
+                                                        BinOp::Mul,
+                                                        ident("x", 22),
+                                                        e(ExprKind::Int(2), 23),
+                                                        24,
+                                                    )),
+                                                    span: sp(25),
+                                                }],
+                                                span: sp(26),
+                                            }),
+                                            27,
+                                        )),
+                                    },
+                                    28,
+                                )],
+                                29,
+                            ),
+                            span: sp(30),
+                        },
+                        // doubled.filter(|x| x > 2) -> List[Int]
+                        Stmt::Let {
+                            name: "big".into(),
+                            mutable: false,
+                            ty: Some(te_generic("List", vec![te("Int", 31)], 32)),
+                            value: call(
+                                field(ident("doubled", 33), "filter", 34),
+                                vec![e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: None,
+                                            span: sp(35),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(bin(
+                                            BinOp::Gt,
+                                            ident("x", 36),
+                                            e(ExprKind::Int(2), 37),
+                                            38,
+                                        )),
+                                    },
+                                    39,
+                                )],
+                                40,
+                            ),
+                            span: sp(41),
+                        },
+                        // strs.each(|s| Io.println(s)) -> Unit
+                        Stmt::Expr(call(
+                            field(ident("strs", 42), "each", 43),
+                            vec![e(
+                                ExprKind::Closure {
+                                    params: vec![ClosureParam {
+                                        name: "s".into(),
+                                        ty: None,
+                                        span: sp(44),
+                                    }],
+                                    ret_type: None,
+                                    body: Box::new(call(
+                                        field(ident("Io", 45), "println", 46),
+                                        vec![ident("s", 47)],
+                                        48,
+                                    )),
+                                },
+                                49,
+                            )],
+                            50,
+                        )),
+                        // big.any(|x| x == 4) and big.all(|x| x > 0)
+                        Stmt::Let {
+                            name: "has4".into(),
+                            mutable: false,
+                            ty: Some(te("Bool", 51)),
+                            value: call(
+                                field(ident("big", 52), "any", 53),
+                                vec![e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: None,
+                                            span: sp(54),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(bin(
+                                            BinOp::Eq,
+                                            ident("x", 55),
+                                            e(ExprKind::Int(4), 56),
+                                            57,
+                                        )),
+                                    },
+                                    58,
+                                )],
+                                59,
+                            ),
+                            span: sp(60),
+                        },
+                        Stmt::Return {
+                            value: Some(bin(
+                                BinOp::And,
+                                ident("has4", 61),
+                                call(
+                                    field(ident("big", 62), "all", 63),
+                                    vec![e(
+                                        ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "x".into(),
+                                                ty: None,
+                                                span: sp(64),
+                                            }],
+                                            ret_type: None,
+                                            body: Box::new(bin(
+                                                BinOp::Gt,
+                                                ident("x", 65),
+                                                e(ExprKind::Int(0), 66),
+                                                67,
+                                            )),
+                                        },
+                                        68,
+                                    )],
+                                    69,
+                                ),
+                                70,
+                            )),
+                            span: sp(71),
+                        },
+                    ],
+                    72,
+                ),
+                // Invalid filter return type -> E0204, impure each -> E0401
+                simple_fn(
+                    "list_ho_bad",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "xs".into(),
+                            mutable: false,
+                            ty: None,
+                            value: e(ExprKind::List(vec![e(ExprKind::Int(1), 80)]), 81),
+                            span: sp(82),
+                        },
+                        Stmt::Let {
+                            name: "_bad_f".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(
+                                field(ident("xs", 83), "filter", 84),
+                                vec![e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "x".into(),
+                                            ty: None,
+                                            span: sp(85),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(ident("x", 86)),
+                                    },
+                                    87,
+                                )],
+                                88,
+                            ),
+                            span: sp(89),
+                        },
+                        Stmt::Expr(call(
+                            field(ident("xs", 90), "each", 91),
+                            vec![e(
+                                ExprKind::Closure {
+                                    params: vec![ClosureParam {
+                                        name: "x".into(),
+                                        ty: None,
+                                        span: sp(92),
+                                    }],
+                                    ret_type: None,
+                                    body: Box::new(call(
+                                        field(ident("Io", 93), "println", 94),
+                                        vec![call(
+                                            field(ident("Int", 95), "to_str", 96),
+                                            vec![ident("x", 97)],
+                                            98,
+                                        )],
+                                        99,
+                                    )),
+                                },
+                                100,
+                            )],
+                            101,
+                        )),
+                    ],
+                    102,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(
+            diags.items.len(),
+            2,
+            "expected E0204 and E0401, got {:?}",
+            diags.items
+        );
+        assert!(has_code(&diags, "E0204"));
+        assert!(has_code(&diags, "E0401"));
+        assert_eq!(
+            checked.node_types.get(&Checker::span_key(sp(30))),
+            Some(&Type::List(Box::new(Type::Int)))
+        );
+    }
+
+    #[test]
+    fn test_v03_extern_fn_and_ffi_capability() {
+        let prog = Program {
+            items: vec![
+                Item::ExternFn(ExternFnDecl {
+                    is_pub: false,
+                    name: "c_abs".into(),
+                    c_name: Some("labs".into()),
+                    params: vec![param("x", false, te("Int", 1), 2)],
+                    ret_type: Some(te("Int", 3)),
+                    span: sp(4),
+                }),
+                Item::ExternFn(ExternFnDecl {
+                    is_pub: true,
+                    name: "puts".into(),
+                    c_name: None,
+                    params: vec![param("s", false, te("Str", 5), 6)],
+                    ret_type: Some(te("Int", 7)),
+                    span: sp(8),
+                }),
+                simple_fn(
+                    "ffi_ok",
+                    vec![],
+                    Some(te("Int", 10)),
+                    None,
+                    vec!["Ffi"],
+                    vec![
+                        Stmt::Let {
+                            name: "_rc".into(),
+                            mutable: false,
+                            ty: Some(te("Int", 11)),
+                            value: call(
+                                ident("puts", 12),
+                                vec![e(ExprKind::Str("hi".into()), 13)],
+                                14,
+                            ),
+                            span: sp(15),
+                        },
+                        Stmt::Return {
+                            value: Some(call(
+                                ident("c_abs", 16),
+                                vec![e(ExprKind::Int(-5), 17)],
+                                18,
+                            )),
+                            span: sp(19),
+                        },
+                    ],
+                    20,
+                ),
+                simple_fn(
+                    "ffi_missing_cap_and_bad_arg",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![Stmt::Let {
+                        name: "_x".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(
+                            ident("c_abs", 21),
+                            vec![e(ExprKind::Str("bad".into()), 22)],
+                            23,
+                        ),
+                        span: sp(24),
+                    }],
+                    25,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 2, "expected E0401 and E0204, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0401"));
+        assert!(has_code(&diags, "E0204"));
+        assert_eq!(
+            checked.extern_fns.get("c_abs"),
+            Some(&ExternFnSig {
+                name: "c_abs".into(),
+                c_name: "labs".into(),
+                params: vec![("x".into(), Type::Int)],
+                ret: Type::Int,
+            })
+        );
+        assert_eq!(
+            checked.extern_fns.get("puts"),
+            Some(&ExternFnSig {
+                name: "puts".into(),
+                c_name: "puts".into(),
+                params: vec![("s".into(), Type::Str)],
+                ret: Type::Int,
+            })
+        );
+    }
+
+    #[test]
+    fn test_v03_http_server_structs_and_serve_n() {
+        let prog = Program {
+            items: vec![
+                Item::TypeAlias(TypeAliasDecl {
+                    is_pub: false,
+                    name: "Port".into(),
+                    distinct: true,
+                    base: te("Int", 1),
+                    refinement: Some(Refinement::Range {
+                        min: 1,
+                        max: 65535,
+                        inclusive: true,
+                        span: sp(2),
+                    }),
+                    span: sp(3),
+                }),
+                // Pure helper using Http.ok / Http.json / Http.status + HttpReq fields
+                simple_fn(
+                    "route",
+                    vec![("req", te("HttpReq", 4), 5)],
+                    Some(te("HttpRes", 6)),
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "_hdr".into(),
+                            mutable: false,
+                            ty: Some(te_generic("Option", vec![te("Str", 7)], 8)),
+                            value: call(
+                                field(field(ident("req", 9), "headers", 10), "get", 11),
+                                vec![e(ExprKind::Str("Host".into()), 12)],
+                                13,
+                            ),
+                            span: sp(14),
+                        },
+                        Stmt::Return {
+                            value: Some(e(
+                                ExprKind::If {
+                                    cond: Box::new(bin(
+                                        BinOp::Eq,
+                                        field(ident("req", 15), "path", 16),
+                                        e(ExprKind::Str("/api".into()), 17),
+                                        18,
+                                    )),
+                                    then_block: Block {
+                                        stmts: vec![Stmt::Expr(call(
+                                            field(ident("Http", 19), "json", 20),
+                                            vec![field(ident("req", 21), "body", 22)],
+                                            23,
+                                        ))],
+                                        span: sp(24),
+                                    },
+                                    else_block: Some(Block {
+                                        stmts: vec![Stmt::Expr(e(
+                                            ExprKind::If {
+                                                cond: Box::new(bin(
+                                                    BinOp::Eq,
+                                                    field(ident("req", 25), "method", 26),
+                                                    e(ExprKind::Str("GET".into()), 27),
+                                                    28,
+                                                )),
+                                                then_block: Block {
+                                                    stmts: vec![Stmt::Expr(call(
+                                                        field(ident("Http", 29), "ok", 30),
+                                                        vec![e(ExprKind::Str("ok".into()), 31)],
+                                                        32,
+                                                    ))],
+                                                    span: sp(33),
+                                                },
+                                                else_block: Some(Block {
+                                                    stmts: vec![Stmt::Expr(call(
+                                                        field(ident("Http", 34), "status", 35),
+                                                        vec![
+                                                            e(ExprKind::Int(405), 36),
+                                                            e(ExprKind::Str("nope".into()), 37),
+                                                        ],
+                                                        38,
+                                                    ))],
+                                                    span: sp(39),
+                                                }),
+                                            },
+                                            40,
+                                        ))],
+                                        span: sp(41),
+                                    }),
+                                },
+                                42,
+                            )),
+                            span: sp(43),
+                        },
+                    ],
+                    44,
+                ),
+                // Http.serve with Int port + Http.serve_n with Port(8080)
+                simple_fn(
+                    "serve_ok",
+                    vec![],
+                    Some(te_generic("Result", vec![te("Unit", 50), te("Str", 51)], 52)),
+                    None,
+                    vec!["Net"],
+                    vec![
+                        Stmt::Let {
+                            name: "_r1".into(),
+                            mutable: false,
+                            ty: Some(te_generic("Result", vec![te("Unit", 53), te("Str", 54)], 55)),
+                            value: call(
+                                field(ident("Http", 56), "serve", 57),
+                                vec![
+                                    e(ExprKind::Int(8080), 58),
+                                    e(
+                                        ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "req".into(),
+                                                ty: None,
+                                                span: sp(59),
+                                            }],
+                                            ret_type: None,
+                                            body: Box::new(call(
+                                                ident("route", 60),
+                                                vec![ident("req", 61)],
+                                                62,
+                                            )),
+                                        },
+                                        63,
+                                    ),
+                                ],
+                                64,
+                            ),
+                            span: sp(65),
+                        },
+                        Stmt::Return {
+                            value: Some(call(
+                                field(ident("Http", 66), "serve_n", 67),
+                                vec![
+                                    call(
+                                        ident("Port", 68),
+                                        vec![e(ExprKind::Int(8080), 69)],
+                                        70,
+                                    ),
+                                    e(ExprKind::Int(3), 71),
+                                    e(
+                                        ExprKind::Closure {
+                                            params: vec![ClosureParam {
+                                                name: "req".into(),
+                                                ty: None,
+                                                span: sp(72),
+                                            }],
+                                            ret_type: None,
+                                            body: Box::new(call(
+                                                field(ident("Http", 73), "ok", 74),
+                                                vec![field(ident("req", 75), "path", 76)],
+                                                77,
+                                            )),
+                                        },
+                                        78,
+                                    ),
+                                ],
+                                79,
+                            )),
+                            span: sp(80),
+                        },
+                    ],
+                    81,
+                ),
+                // Missing uses (Net) -> E0401, bad port type -> E0204
+                simple_fn(
+                    "serve_bad",
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    vec![Stmt::Let {
+                        name: "_bad".into(),
+                        mutable: false,
+                        ty: None,
+                        value: call(
+                            field(ident("Http", 90), "serve_n", 91),
+                            vec![
+                                e(ExprKind::Str("8080".into()), 92),
+                                e(ExprKind::Int(1), 93),
+                                e(
+                                    ExprKind::Closure {
+                                        params: vec![ClosureParam {
+                                            name: "_req".into(),
+                                            ty: None,
+                                            span: sp(94),
+                                        }],
+                                        ret_type: None,
+                                        body: Box::new(call(
+                                            field(ident("Http", 95), "ok", 96),
+                                            vec![e(ExprKind::Str("hi".into()), 97)],
+                                            98,
+                                        )),
+                                    },
+                                    99,
+                                ),
+                            ],
+                            100,
+                        ),
+                        span: sp(101),
+                    }],
+                    102,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 2, "expected E0401 and E0204, got {:?}", diags.items);
+        assert!(has_code(&diags, "E0401"));
+        assert!(has_code(&diags, "E0204"));
+        assert!(checked.structs.contains_key("HttpReq"));
+        assert!(checked.structs.contains_key("HttpRes"));
+    }
+
+    #[test]
+    fn test_v03_db_sqlite_capability_and_methods() {
+        let prog = Program {
+            items: vec![
+                simple_fn(
+                    "db_ok",
+                    vec![],
+                    Some(te("Unit", 1)),
+                    Some(te("Str", 2)),
+                    vec!["Db"],
+                    vec![
+                        Stmt::Let {
+                            name: "conn".into(),
+                            mutable: false,
+                            ty: Some(te("DbConn", 3)),
+                            value: e(
+                                ExprKind::Try(Box::new(call(
+                                    field(ident("Db", 4), "memory", 5),
+                                    vec![],
+                                    6,
+                                ))),
+                                7,
+                            ),
+                            span: sp(8),
+                        },
+                        Stmt::Let {
+                            name: "_conn2".into(),
+                            mutable: false,
+                            ty: Some(te_generic("Result", vec![te("DbConn", 9), te("Str", 10)], 11)),
+                            value: call(
+                                field(ident("Db", 12), "open", 13),
+                                vec![e(ExprKind::Str("app.db".into()), 14)],
+                                15,
+                            ),
+                            span: sp(16),
+                        },
+                        Stmt::Let {
+                            name: "_changed".into(),
+                            mutable: false,
+                            ty: Some(te("Int", 17)),
+                            value: e(
+                                ExprKind::Try(Box::new(call(
+                                    field(ident("conn", 18), "exec", 19),
+                                    vec![
+                                        e(ExprKind::Str("INSERT INTO t VALUES (?)".into()), 20),
+                                        e(ExprKind::List(vec![e(ExprKind::Str("v".into()), 21)]), 22),
+                                    ],
+                                    23,
+                                ))),
+                                24,
+                            ),
+                            span: sp(25),
+                        },
+                        Stmt::Let {
+                            name: "_rows".into(),
+                            mutable: false,
+                            ty: Some(te_generic(
+                                "List",
+                                vec![te_generic("Map", vec![te("Str", 26), te("Str", 27)], 28)],
+                                29,
+                            )),
+                            value: e(
+                                ExprKind::Try(Box::new(call(
+                                    field(ident("conn", 30), "query", 31),
+                                    vec![
+                                        e(ExprKind::Str("SELECT * FROM t".into()), 32),
+                                        e(ExprKind::List(vec![]), 33),
+                                    ],
+                                    34,
+                                ))),
+                                35,
+                            ),
+                            span: sp(36),
+                        },
+                        Stmt::Expr(call(field(ident("conn", 37), "close", 38), vec![], 39)),
+                    ],
+                    40,
+                ),
+                simple_fn(
+                    "db_missing_cap",
+                    vec![("c", te("DbConn", 50), 51)],
+                    None,
+                    None,
+                    vec![],
+                    vec![
+                        Stmt::Let {
+                            name: "_r".into(),
+                            mutable: false,
+                            ty: None,
+                            value: call(field(ident("Db", 52), "memory", 53), vec![], 54),
+                            span: sp(55),
+                        },
+                        Stmt::Expr(call(field(ident("c", 56), "close", 57), vec![], 58)),
+                    ],
+                    59,
+                ),
+            ],
+        };
+        let (checked, diags) = check(&prog);
+        assert_eq!(diags.items.len(), 2, "expected 2 E0401 errors, got {:?}", diags.items);
+        assert!(diags.items.iter().all(|d| d.code == "E0401"));
+        assert!(checked.needs_sqlite);
     }
 }
