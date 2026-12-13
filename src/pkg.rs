@@ -727,6 +727,215 @@ pub fn resolve_package_import(import_path: &str, from_dir: &Path) -> Option<Path
     None
 }
 
+fn is_safe_lib_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+}
+
+fn find_toml_array_end(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return Some(i),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_toml_string_array_inner(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after_quote) = rest.strip_prefix('"') {
+            let mut val = String::new();
+            let mut chars = after_quote.char_indices();
+            let mut end_idx = None;
+            while let Some((i, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        end_idx = Some(i + 1);
+                        break;
+                    }
+                    '\\' => {
+                        let Some((_, esc)) = chars.next() else {
+                            break;
+                        };
+                        match esc {
+                            '"' => val.push('"'),
+                            '\\' => val.push('\\'),
+                            'n' => val.push('\n'),
+                            'r' => val.push('\r'),
+                            't' => val.push('\t'),
+                            other => {
+                                val.push('\\');
+                                val.push(other);
+                            }
+                        }
+                    }
+                    other => val.push(other),
+                }
+            }
+            let Some(idx) = end_idx else {
+                break;
+            };
+            items.push(val);
+            rest = &after_quote[idx..];
+        } else if let Some(after_quote) = rest.strip_prefix('\'') {
+            let Some(end_idx) = after_quote.find('\'') else {
+                break;
+            };
+            items.push(after_quote[..end_idx].to_string());
+            rest = &after_quote[end_idx + 1..];
+        } else {
+            break;
+        }
+    }
+    items
+}
+
+fn parse_build_libs_from_manifest(manifest_path: &Path) -> Vec<String> {
+    let Ok(content) = fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    let mut libs = Vec::new();
+    let mut in_build = false;
+    let mut collecting_libs: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line.trim());
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(ref mut buf) = collecting_libs {
+            buf.push(' ');
+            buf.push_str(line);
+            if let Some(end_idx) = find_toml_array_end(buf) {
+                let inner = &buf[1..end_idx];
+                libs.extend(parse_toml_string_array_inner(inner));
+                collecting_libs = None;
+            }
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            in_build = sec == "build";
+            continue;
+        }
+
+        if !in_build {
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        if raw_key.trim() != "libs" {
+            continue;
+        }
+        let val = raw_val.trim();
+        if !val.starts_with('[') {
+            continue;
+        }
+        if let Some(end_idx) = find_toml_array_end(val) {
+            libs.extend(parse_toml_string_array_inner(&val[1..end_idx]));
+        } else {
+            collecting_libs = Some(val.to_string());
+        }
+    }
+
+    libs
+}
+
+/// Walk upward from `entry_file`'s parent directory to find the project's `monster.toml`,
+/// then parse `[build]` `libs = [...]` from the root `monster.toml` and any
+/// `.monster/deps/*/monster.toml` manifests.
+///
+/// Each library name is validated (non-empty and consisting of ASCII alphanumeric, `_`, `-`,
+/// `+`, `.`, not starting with `-`) and deduplicated while preserving order.
+pub fn collect_build_libs(entry_file: &Path) -> Vec<String> {
+    let raw_dir = match entry_file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let start = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());
+
+    let mut project_root: Option<PathBuf> = None;
+    let mut fallback_deps_root: Option<PathBuf> = None;
+    let mut cur: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = cur {
+        if dir.join("monster.toml").is_file() {
+            project_root = Some(dir.to_path_buf());
+            break;
+        }
+        if fallback_deps_root.is_none() && dir.join(".monster").join("deps").is_dir() {
+            fallback_deps_root = Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+
+    let Some(root) = project_root.or(fallback_deps_root) else {
+        return Vec::new();
+    };
+
+    let mut result = Vec::new();
+    for lib in parse_build_libs_from_manifest(&root.join("monster.toml")) {
+        if is_safe_lib_name(&lib) && !result.contains(&lib) {
+            result.push(lib);
+        }
+    }
+
+    let deps_dir = root.join(".monster").join("deps");
+    if deps_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&deps_dir) {
+            let mut dep_manifests: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path().join("monster.toml"))
+                .filter(|p| p.is_file())
+                .collect();
+            dep_manifests.sort();
+            for manifest_path in dep_manifests {
+                for lib in parse_build_libs_from_manifest(&manifest_path) {
+                    if is_safe_lib_name(&lib) && !result.contains(&lib) {
+                        result.push(lib);
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
 // Keep env imported cleanly only if needed, or remove unused import warning.
 #[allow(dead_code)]
 fn _current_dir_fallback() -> PathBuf {
@@ -918,6 +1127,42 @@ mod tests {
             src2,
             DepSource::Git("https://github.com/atpaawej/monster-http.git".to_string())
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_build_libs_reads_root_and_dep_manifests() {
+        let base = temp_dir("build_libs");
+        let project = base.join("app");
+        let nested_src = project.join("src").join("nested");
+        fs::create_dir_all(&nested_src).unwrap();
+
+        fs::write(
+            project.join("monster.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.mon\"\n\n[build]\nlibs = [\"openblas\", \"m\", \"invalid;lib\", \"\"]\n",
+        )
+        .unwrap();
+
+        let dep_a = project.join(".monster/deps/linalg");
+        fs::create_dir_all(&dep_a).unwrap();
+        fs::write(
+            dep_a.join("monster.toml"),
+            "[package]\nname = \"linalg\"\nversion = \"0.1.0\"\nentry = \"src/lib.mon\"\n\n[build]\nlibs = [\n  \"m\",\n  \"stdc++\",\n  \"-bad\",\n]\n",
+        )
+        .unwrap();
+
+        let dep_b = project.join(".monster/deps/zwrap");
+        fs::create_dir_all(&dep_b).unwrap();
+        fs::write(
+            dep_b.join("monster.toml"),
+            "[package]\nname = \"zwrap\"\nversion = \"0.1.0\"\nentry = \"src/lib.mon\"\n\n[build]\nlibs = [\"z\", \"openblas\"]\n",
+        )
+        .unwrap();
+
+        let entry = nested_src.join("main.mon");
+        let libs = collect_build_libs(&entry);
+        assert_eq!(libs, vec!["openblas", "m", "stdc++", "z"]);
 
         let _ = fs::remove_dir_all(&base);
     }

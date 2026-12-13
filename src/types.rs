@@ -12,6 +12,8 @@ pub enum Type {
     Str,
     Unit,
     DbConn,
+    TcpConn,
+    TcpListener,
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
@@ -43,6 +45,8 @@ impl Type {
             Type::Str => "Str".into(),
             Type::Unit => "Unit".into(),
             Type::DbConn => "DbConn".into(),
+            Type::TcpConn => "TcpConn".into(),
+            Type::TcpListener => "TcpListener".into(),
             Type::List(t) => format!("List[{}]", t.display_name()),
             Type::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
             Type::Set(t) => format!("Set[{}]", t.display_name()),
@@ -124,6 +128,8 @@ pub struct TraitInfo {
     pub methods: Vec<FnSig>,
 }
 
+pub type SpanKey = (u32, usize, usize);
+
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub program: Program,
@@ -137,21 +143,22 @@ pub struct CheckedProgram {
     pub methods: HashMap<(String, String), FnSig>,
     pub functions: HashMap<String, FnSig>,
     pub extern_fns: HashMap<String, ExternFnSig>,
-    /// Resolved expression / binding / pattern types keyed by `(span.start, span.end)`
-    pub node_types: HashMap<(usize, usize), Type>,
-    /// Resolved error types for fallible call/expr spans `(span.start, span.end)`
-    pub node_errors: HashMap<(usize, usize), Type>,
-    /// Resolved concrete type arguments for generic function or struct calls keyed by `(span.start, span.end)`
-    pub generic_calls: HashMap<(usize, usize), Vec<Type>>,
-    /// Resolved `(TypeName, MethodName)` for `impl`/`trait` method calls keyed by `(span.start, span.end)`
-    pub method_targets: HashMap<(usize, usize), (String, String)>,
-    /// Captured `(var_name, Type)` for closure expressions keyed by `(span.start, span.end)`
-    pub closure_captures: HashMap<(usize, usize), Vec<(String, Type)>>,
+    /// Resolved expression / binding / pattern types keyed by `(span.file_id, span.start, span.end)`
+    pub node_types: HashMap<SpanKey, Type>,
+    /// Resolved error types for fallible call/expr spans `(span.file_id, span.start, span.end)`
+    pub node_errors: HashMap<SpanKey, Type>,
+    /// Resolved concrete type arguments for generic function or struct calls keyed by `(span.file_id, span.start, span.end)`
+    pub generic_calls: HashMap<SpanKey, Vec<Type>>,
+    /// Resolved `(TypeName, MethodName)` for `impl`/`trait` method calls keyed by `(span.file_id, span.start, span.end)`
+    pub method_targets: HashMap<SpanKey, (String, String)>,
+    /// Captured `(var_name, Type)` for closure expressions keyed by `(span.file_id, span.start, span.end)`
+    pub closure_captures: HashMap<SpanKey, Vec<(String, Type)>>,
     /// Concrete types passed to `Json.encode` or `Json.decode[T]`
     pub json_types: BTreeSet<Type>,
     pub needs_sqlite: bool,
     pub needs_tls: bool,
     pub needs_pthread: bool,
+    pub needs_zlib: bool,
 }
 
 impl CheckedProgram {

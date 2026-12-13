@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 
-use crate::ast::{Block, Expr, ExprKind, FnDecl, Item, Program, Stmt};
+use crate::ast::{Block, Expr, ExprKind, FStrPart, FnDecl, Item, Program, Stmt};
 use crate::checker;
 use crate::diag::{DiagnosticBag, Severity};
 use crate::fmt;
@@ -494,7 +494,10 @@ fn hover_text_at_offset(text: &str, checked: &CheckedProgram, offset: usize) -> 
     // 2. Check method call targets whose span contains offset.
     if let Some((word, _, _)) = word_info {
         let mut best_method: Option<(usize, &(String, String))> = None;
-        for (&(s, e), target) in &checked.method_targets {
+        for (&(fid, s, e), target) in &checked.method_targets {
+            if fid != 0 {
+                continue;
+            }
             if offset >= s && offset < e && target.1 == word {
                 let len = e.saturating_sub(s);
                 if best_method.map_or(true, |(best_len, _)| len < best_len) {
@@ -575,10 +578,10 @@ fn hover_text_at_offset(text: &str, checked: &CheckedProgram, offset: usize) -> 
         }
     }
 
-    // 5. Find smallest AST node type containing `offset`.
-    let mut best: Option<(usize, (usize, usize), &Type)> = None;
-    for (&(s, e), ty) in &checked.node_types {
-        if *ty == Type::Unknown {
+    // 5. Find smallest AST node type containing `offset` in the entry document (`file_id == 0`).
+    let mut best: Option<(usize, (u32, usize, usize), &Type)> = None;
+    for (&(fid, s, e), ty) in &checked.node_types {
+        if fid != 0 || *ty == Type::Unknown {
             continue;
         }
         let contains = if s == e {
@@ -589,7 +592,7 @@ fn hover_text_at_offset(text: &str, checked: &CheckedProgram, offset: usize) -> 
         if contains {
             let len = e.saturating_sub(s);
             if best.map_or(true, |(best_len, _, _)| len < best_len) {
-                best = Some((len, (s, e), ty));
+                best = Some((len, (fid, s, e), ty));
             }
         }
     }
@@ -783,9 +786,18 @@ fn find_call_in_expr<'a>(expr: &'a Expr, offset: usize) -> Option<&'a str> {
         ExprKind::Field { base, .. } | ExprKind::Unary { expr: base, .. } | ExprKind::Try(base) | ExprKind::Spawn { expr: base } => {
             find_call_in_expr(base, offset)
         }
+        ExprKind::FStr(parts) => parts.iter().find_map(|p| match p {
+            FStrPart::Literal(_) => None,
+            FStrPart::Expr(e) => find_call_in_expr(e, offset),
+        }),
         ExprKind::Index { base, index } => {
             find_call_in_expr(base, offset).or_else(|| find_call_in_expr(index, offset))
         }
+        ExprKind::IndexMulti { base, indices } => find_call_in_expr(base, offset)
+            .or_else(|| indices.iter().find_map(|i| find_call_in_expr(i, offset))),
+        ExprKind::Slice { base, start, end } => find_call_in_expr(base, offset)
+            .or_else(|| start.as_ref().and_then(|s| find_call_in_expr(s, offset)))
+            .or_else(|| end.as_ref().and_then(|e| find_call_in_expr(e, offset))),
         ExprKind::Binary { left, right, .. } => {
             find_call_in_expr(left, offset).or_else(|| find_call_in_expr(right, offset))
         }

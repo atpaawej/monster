@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ast::{
-    BinOp, Block, CapOverride, Expr, ExprKind, FnDecl, ForIter, ImplDecl, Item, Pattern,
+    BinOp, Block, CapOverride, Expr, ExprKind, FStrPart, FnDecl, ForIter, ImplDecl, Item, Pattern,
     RefineTarget, Refinement, Stmt, TestDecl, TypeExpr, UnaryOp,
 };
 use crate::span::Span;
@@ -56,6 +56,10 @@ struct Codegen<'a> {
     has_http: bool,
     has_http_server: bool,
     has_json: bool,
+    has_regex: bool,
+    has_csv: bool,
+    has_process: bool,
+    has_tcp: bool,
 
     lists: BTreeMap<String, Type>,
     maps: BTreeMap<String, (Type, Type)>,
@@ -91,6 +95,10 @@ impl<'a> Codegen<'a> {
             has_http: false,
             has_http_server: false,
             has_json: !checked.json_types.is_empty(),
+            has_regex: false,
+            has_csv: false,
+            has_process: false,
+            has_tcp: false,
             lists: BTreeMap::new(),
             maps: BTreeMap::new(),
             sets: BTreeMap::new(),
@@ -256,6 +264,8 @@ impl<'a> Codegen<'a> {
             Type::Str => "MnStr".to_string(),
             Type::Unit | Type::Unknown => "uint8_t".to_string(),
             Type::DbConn => "MnDbConn".to_string(),
+            Type::TcpConn => "MnTcpConn".to_string(),
+            Type::TcpListener => "MnTcpListener".to_string(),
             Type::Fn { params, ret } => {
                 let pids: Vec<String> = if params.is_empty() {
                     vec!["void".to_string()]
@@ -309,6 +319,8 @@ impl<'a> Codegen<'a> {
             Type::Str => "Str".to_string(),
             Type::Unit | Type::Unknown => "Unit".to_string(),
             Type::DbConn => "DbConn".to_string(),
+            Type::TcpConn => "TcpConn".to_string(),
+            Type::TcpListener => "TcpListener".to_string(),
             Type::Fn { params, ret } => {
                 let pids: Vec<String> = params.iter().map(|p| self.json_type_id(p)).collect();
                 format!("Fn_{}__ret_{}", pids.join("_"), self.json_type_id(ret))
@@ -346,6 +358,8 @@ impl<'a> Codegen<'a> {
             Type::Bool => "false",
             Type::Str
             | Type::DbConn
+            | Type::TcpConn
+            | Type::TcpListener
             | Type::Fn { .. }
             | Type::Struct(_)
             | Type::GenericStruct(_, _)
@@ -382,6 +396,12 @@ impl<'a> Codegen<'a> {
                         ("status".to_string(), Type::Int),
                         ("body".to_string(), Type::Str),
                         ("content_type".to_string(), Type::Str),
+                    ]
+                } else if name == "ProcessOut" {
+                    vec![
+                        ("code".to_string(), Type::Int),
+                        ("stdout".to_string(), Type::Str),
+                        ("stderr".to_string(), Type::Str),
                     ]
                 } else {
                     Vec::new()
@@ -470,6 +490,8 @@ impl<'a> Codegen<'a> {
         let res = match &canon {
             Type::Str
             | Type::DbConn
+            | Type::TcpConn
+            | Type::TcpListener
             | Type::Fn { .. }
             | Type::List(_)
             | Type::Map(_, _)
@@ -503,6 +525,8 @@ impl<'a> Codegen<'a> {
             canon,
             Type::Str
                 | Type::DbConn
+                | Type::TcpConn
+                | Type::TcpListener
                 | Type::Fn { .. }
                 | Type::List(_)
                 | Type::Map(_, _)
@@ -615,9 +639,16 @@ impl<'a> Codegen<'a> {
                 if sname == "HttpReq" || sname == "HttpRes" {
                     self.has_http = true;
                 }
+                if sname == "ProcessOut" {
+                    self.has_process = true;
+                }
                 for (_, fty) in self.struct_fields(&canon) {
                     self.register_type_rec(&fty, seen);
                 }
+            }
+            Type::TcpConn | Type::TcpListener => {
+                self.has_net = true;
+                self.has_tcp = true;
             }
             Type::Enum(_) => {
                 for v in self.enum_variants(&canon, false) {
@@ -761,8 +792,12 @@ impl<'a> Codegen<'a> {
                             } else {
                                 Type::Enum(other.to_string())
                             }
-                        } else if other == "HttpReq" || other == "HttpRes" {
+                        } else if other == "HttpReq" || other == "HttpRes" || other == "ProcessOut" {
                             Type::Struct(other.to_string())
+                        } else if other == "TcpConn" {
+                            Type::TcpConn
+                        } else if other == "TcpListener" {
+                            Type::TcpListener
                         } else if self.checked.errors.contains_key(other) {
                             Type::Error(other.to_string())
                         } else if self.checked.type_aliases.contains_key(other) {
@@ -905,6 +940,13 @@ impl<'a> Codegen<'a> {
                 let tid = self.c_try_type(&ret_c, &err_c);
                 self.tries.insert(tid, (ret_c, err_c));
             }
+        }
+
+        for esig in self.collect_extern_sigs() {
+            for (_, pty) in &esig.params {
+                self.register_type(pty);
+            }
+            self.register_type(&esig.ret);
         }
 
         let method_sigs: Vec<((String, String), FnSig)> = self
@@ -1196,7 +1238,7 @@ impl<'a> Codegen<'a> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { ty, value, span, .. } => {
-                    if let Some(t) = self.checked.node_types.get(&(span.start, span.end)) {
+                    if let Some(t) = self.checked.node_types.get(&(span.file_id, span.start, span.end)) {
                         let sub = Self::subst_type_with(t, subst);
                         self.register_type(&sub);
                     }
@@ -1252,11 +1294,11 @@ impl<'a> Codegen<'a> {
         work_fns: &mut Vec<MonoFnKey>,
         work_methods: &mut Vec<MonoMethodKey>,
     ) {
-        if let Some(t) = self.checked.node_types.get(&(expr.span.start, expr.span.end)) {
+        if let Some(t) = self.checked.node_types.get(&(expr.span.file_id, expr.span.start, expr.span.end)) {
             let sub = Self::subst_type_with(t, subst);
             self.register_type(&sub);
         }
-        if let Some(et) = self.checked.node_errors.get(&(expr.span.start, expr.span.end)) {
+        if let Some(et) = self.checked.node_errors.get(&(expr.span.file_id, expr.span.start, expr.span.end)) {
             let sub = Self::subst_type_with(et, subst);
             self.register_type(&sub);
         }
@@ -1278,7 +1320,7 @@ impl<'a> Codegen<'a> {
                 if let Some(gargs) = self
                     .checked
                     .generic_calls
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                 {
                     resolved_args = gargs
                         .iter()
@@ -1290,7 +1332,7 @@ impl<'a> Codegen<'a> {
                         .map(|te| self.resolve_type_expr_with(te, subst))
                         .collect();
                 } else if let Some(Type::GenericStruct(_, gargs)) =
-                    self.checked.node_types.get(&(expr.span.start, expr.span.end))
+                    self.checked.node_types.get(&(expr.span.file_id, expr.span.start, expr.span.end))
                 {
                     resolved_args = gargs
                         .iter()
@@ -1309,8 +1351,108 @@ impl<'a> Codegen<'a> {
                 self.scan_expr_for_uses(base, subst, work_fns, work_methods);
             }
             ExprKind::Index { base, index } => {
+                if let Some((tname, mname)) = self
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    let mut margs = Vec::new();
+                    if let Some(base_ty) = self
+                        .checked
+                        .node_types
+                        .get(&(base.span.file_id, base.span.start, base.span.end))
+                    {
+                        let sub_base = Self::subst_type_with(base_ty, subst);
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_base {
+                            margs.extend(ga);
+                        }
+                    }
+                    if !margs.is_empty() {
+                        work_methods.push(MonoMethodKey {
+                            type_name: tname,
+                            method_name: mname,
+                            args: margs,
+                        });
+                    }
+                }
                 self.scan_expr_for_uses(base, subst, work_fns, work_methods);
                 self.scan_expr_for_uses(index, subst, work_fns, work_methods);
+            }
+            ExprKind::IndexMulti { base, indices } => {
+                self.register_type(&Type::List(Box::new(Type::Int)));
+                if let Some((tname, mname)) = self
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    let mut margs = Vec::new();
+                    if let Some(base_ty) = self
+                        .checked
+                        .node_types
+                        .get(&(base.span.file_id, base.span.start, base.span.end))
+                    {
+                        let sub_base = Self::subst_type_with(base_ty, subst);
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_base {
+                            margs.extend(ga);
+                        }
+                    }
+                    if !margs.is_empty() {
+                        work_methods.push(MonoMethodKey {
+                            type_name: tname,
+                            method_name: mname,
+                            args: margs,
+                        });
+                    }
+                }
+                self.scan_expr_for_uses(base, subst, work_fns, work_methods);
+                for idx in indices {
+                    self.scan_expr_for_uses(idx, subst, work_fns, work_methods);
+                }
+            }
+            ExprKind::Slice { base, start, end } => {
+                self.register_type(&Type::Option(Box::new(Type::Int)));
+                if let Some((tname, mname)) = self
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    let mut margs = Vec::new();
+                    if let Some(base_ty) = self
+                        .checked
+                        .node_types
+                        .get(&(base.span.file_id, base.span.start, base.span.end))
+                    {
+                        let sub_base = Self::subst_type_with(base_ty, subst);
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_base {
+                            margs.extend(ga);
+                        }
+                    }
+                    if !margs.is_empty() {
+                        work_methods.push(MonoMethodKey {
+                            type_name: tname,
+                            method_name: mname,
+                            args: margs,
+                        });
+                    }
+                }
+                self.scan_expr_for_uses(base, subst, work_fns, work_methods);
+                if let Some(s) = start {
+                    self.scan_expr_for_uses(s, subst, work_fns, work_methods);
+                }
+                if let Some(e) = end {
+                    self.scan_expr_for_uses(e, subst, work_fns, work_methods);
+                }
+            }
+            ExprKind::FStr(parts) => {
+                self.register_type(&Type::Str);
+                for p in parts {
+                    if let FStrPart::Expr(e) = p {
+                        self.scan_expr_for_uses(e, subst, work_fns, work_methods);
+                    }
+                }
             }
             ExprKind::Call {
                 callee,
@@ -1320,11 +1462,11 @@ impl<'a> Codegen<'a> {
                 let mut call_targs: Vec<Type> = self
                     .checked
                     .generic_calls
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                     .or_else(|| {
                         self.checked
                             .generic_calls
-                            .get(&(callee.span.start, callee.span.end))
+                            .get(&(callee.span.file_id, callee.span.start, callee.span.end))
                     })
                     .map(|v| v.iter().map(|a| Self::subst_type_with(a, subst)).collect())
                     .unwrap_or_default();
@@ -1355,6 +1497,81 @@ impl<'a> Codegen<'a> {
                                 Box::new(Type::Str),
                             ));
                         }
+                        if obj == "Net" && (method == "tcp_connect" || method == "tcp_listen") {
+                            self.has_net = true;
+                            self.has_tcp = true;
+                            self.register_type(&Type::Result(
+                                Box::new(Type::TcpConn),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::TcpListener),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Unit),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Str),
+                                Box::new(Type::Str),
+                            ));
+                        }
+                        if obj == "Regex" {
+                            self.has_regex = true;
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Bool),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Option(Box::new(Type::Str))),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::List(Box::new(Type::Str))),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Str),
+                                Box::new(Type::Str),
+                            ));
+                        }
+                        if obj == "Csv" {
+                            self.has_csv = true;
+                            self.register_type(&Type::List(Box::new(Type::List(Box::new(Type::Str)))));
+                        }
+                        if obj == "Zlib" {
+                            self.register_type(&Type::List(Box::new(Type::Byte)));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::List(Box::new(Type::Byte))),
+                                Box::new(Type::Str),
+                            ));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Str),
+                                Box::new(Type::Str),
+                            ));
+                        }
+                        if obj == "Process" {
+                            self.has_process = true;
+                            self.register_type(&Type::List(Box::new(Type::Str)));
+                            self.register_type(&Type::Struct("ProcessOut".into()));
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Struct("ProcessOut".into())),
+                                Box::new(Type::Str),
+                            ));
+                        }
+                        if obj == "Float" && method == "parse" {
+                            self.register_type(&Type::Result(
+                                Box::new(Type::Float),
+                                Box::new(Type::Str),
+                            ));
+                        }
+                        if obj == "Str" && method == "chars" {
+                            self.register_type(&Type::List(Box::new(Type::Str)));
+                        }
+                        if obj == "Str" && method == "bytes" {
+                            self.register_type(&Type::List(Box::new(Type::Byte)));
+                        }
                         if obj == "Http" {
                             self.has_http = true;
                             if method == "serve" || method == "serve_n" {
@@ -1372,7 +1589,7 @@ impl<'a> Codegen<'a> {
                             if let Some(arg_ty) = self
                                 .checked
                                 .node_types
-                                .get(&(args[0].span.start, args[0].span.end))
+                                .get(&(args[0].span.file_id, args[0].span.start, args[0].span.end))
                                 .cloned()
                             {
                                 let sub = Self::subst_type_with(&arg_ty, subst);
@@ -1383,7 +1600,7 @@ impl<'a> Codegen<'a> {
                             if let Some(Type::Result(ok, _)) = self
                                 .checked
                                 .node_types
-                                .get(&(expr.span.start, expr.span.end))
+                                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                                 .cloned()
                             {
                                 let sub = Self::subst_type_with(&ok, subst);
@@ -1394,11 +1611,17 @@ impl<'a> Codegen<'a> {
                         }
                     }
 
+                    if method == "chars" {
+                        self.register_type(&Type::List(Box::new(Type::Str)));
+                    }
+                    if method == "bytes" {
+                        self.register_type(&Type::List(Box::new(Type::Byte)));
+                    }
                     if method == "map" && args.len() == 1 {
                         if let Some(Type::Fn { ret, .. }) = self
                             .checked
                             .node_types
-                            .get(&(args[0].span.start, args[0].span.end))
+                            .get(&(args[0].span.file_id, args[0].span.start, args[0].span.end))
                             .cloned()
                         {
                             let sub_ret = Self::subst_type_with(&ret, subst);
@@ -1409,11 +1632,11 @@ impl<'a> Codegen<'a> {
                     if let Some((tname, mname)) = self
                         .checked
                         .method_targets
-                        .get(&(expr.span.start, expr.span.end))
+                        .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                         .or_else(|| {
                             self.checked
                                 .method_targets
-                                .get(&(callee.span.start, callee.span.end))
+                                .get(&(callee.span.file_id, callee.span.start, callee.span.end))
                         })
                         .cloned()
                     {
@@ -1421,7 +1644,7 @@ impl<'a> Codegen<'a> {
                         if let Some(base_ty) = self
                             .checked
                             .node_types
-                            .get(&(base.span.start, base.span.end))
+                            .get(&(base.span.file_id, base.span.start, base.span.end))
                         {
                             let sub_base = Self::subst_type_with(base_ty, subst);
                             if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_base {
@@ -1432,7 +1655,7 @@ impl<'a> Codegen<'a> {
                             if let Some(Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga)) = self
                                 .checked
                                 .node_types
-                                .get(&(expr.span.start, expr.span.end))
+                                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                             {
                                 let sub_ga: Vec<Type> =
                                     ga.iter().map(|a| Self::subst_type_with(a, subst)).collect();
@@ -1460,9 +1683,70 @@ impl<'a> Codegen<'a> {
                 }
             }
             ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) => {
+                if let Some((tname, mname)) = self
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    let mut margs = Vec::new();
+                    if let Some(inner_ty) = self
+                        .checked
+                        .node_types
+                        .get(&(inner.span.file_id, inner.span.start, inner.span.end))
+                    {
+                        let sub_inner = Self::subst_type_with(inner_ty, subst);
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_inner {
+                            margs.extend(ga);
+                        }
+                    }
+                    if !margs.is_empty() {
+                        work_methods.push(MonoMethodKey {
+                            type_name: tname,
+                            method_name: mname,
+                            args: margs,
+                        });
+                    }
+                }
                 self.scan_expr_for_uses(inner, subst, work_fns, work_methods);
             }
             ExprKind::Binary { left, right, .. } => {
+                if let Some((tname, mname)) = self
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    let mut margs = Vec::new();
+                    if let Some(left_ty) = self
+                        .checked
+                        .node_types
+                        .get(&(left.span.file_id, left.span.start, left.span.end))
+                    {
+                        let sub_left = Self::subst_type_with(left_ty, subst);
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = sub_left {
+                            margs.extend(ga);
+                        }
+                    }
+                    if margs.is_empty() {
+                        if let Some(Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga)) = self
+                            .checked
+                            .node_types
+                            .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                        {
+                            let sub_ga: Vec<Type> =
+                                ga.iter().map(|a| Self::subst_type_with(a, subst)).collect();
+                            margs.extend(sub_ga);
+                        }
+                    }
+                    if !margs.is_empty() {
+                        work_methods.push(MonoMethodKey {
+                            type_name: tname,
+                            method_name: mname,
+                            args: margs,
+                        });
+                    }
+                }
                 self.scan_expr_for_uses(left, subst, work_fns, work_methods);
                 self.scan_expr_for_uses(right, subst, work_fns, work_methods);
             }
@@ -1516,14 +1800,14 @@ impl<'a> Codegen<'a> {
                 if let Some(Type::Task(inner_t)) = self
                     .checked
                     .node_types
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                 {
                     let sub = Self::subst_type_with(inner_t, subst);
                     self.register_type(&Type::Task(Box::new(sub)));
                 } else if let Some(inner_t) = self
                     .checked
                     .node_types
-                    .get(&(inner.span.start, inner.span.end))
+                    .get(&(inner.span.file_id, inner.span.start, inner.span.end))
                 {
                     let sub = Self::subst_type_with(inner_t, subst);
                     self.register_type(&Type::Task(Box::new(sub)));
@@ -1543,7 +1827,7 @@ impl<'a> Codegen<'a> {
                         let pt = self.resolve_type_expr_with(te, subst);
                         self.register_type(&pt);
                         p_tys.push(pt);
-                    } else if let Some(pt) = self.checked.node_types.get(&(p.span.start, p.span.end))
+                    } else if let Some(pt) = self.checked.node_types.get(&(p.span.file_id, p.span.start, p.span.end))
                     {
                         let sub = Self::subst_type_with(pt, subst);
                         self.register_type(&sub);
@@ -1563,7 +1847,7 @@ impl<'a> Codegen<'a> {
                 if let Some(caps) = self
                     .checked
                     .closure_captures
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                     .cloned()
                 {
                     for (_, cty) in caps {
@@ -1599,6 +1883,21 @@ impl<'a> Codegen<'a> {
         } else {
             ""
         };
+        let regex_inc = if self.has_regex {
+            "#include <regex.h>\n"
+        } else {
+            ""
+        };
+        let zlib_inc = if self.checked.needs_zlib {
+            "#include <zlib.h>\n"
+        } else {
+            ""
+        };
+        let process_inc = if self.has_process {
+            "#include <unistd.h>\n#include <sys/wait.h>\n#include <poll.h>\n"
+        } else {
+            ""
+        };
 
         let prelude = format!(
             r#"#define _POSIX_C_SOURCE 200809L
@@ -1607,11 +1906,13 @@ impl<'a> Codegen<'a> {
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
-{pthread_inc}{net_inc}{tls_inc}{sqlite_inc}
+{pthread_inc}{net_inc}{tls_inc}{sqlite_inc}{regex_inc}{zlib_inc}{process_inc}
 static const bool _mn_test_mode = {test_flag};
 static bool _mn_current_test_failed = false;
 
@@ -1794,6 +2095,44 @@ static inline MnStr mn_str_replace(MnStr _s, MnStr _from, MnStr _to) {{
     return _r;
 }}
 
+static inline MnStr mn_str_from_byte(uint8_t _b) {{
+    char _c = (char)_b;
+    return mn_str_new_copy(&_c, 1);
+}}
+
+static inline MnStr mn_str_slice(MnStr _s, int64_t _start, int64_t _end) {{
+    if (_start < 0) _start = 0;
+    if (_end > _s.len) _end = _s.len;
+    if (_end <= _start) return mn_str_lit("", 0);
+    return mn_str_new_copy(_s.data + _start, _end - _start);
+}}
+
+static inline MnStr mn_str_to_lower(MnStr _s) {{
+    if (_s.len <= 0) return mn_str_lit("", 0);
+    char* _buf = NULL;
+    MnStr _r = _mn_str_alloc(_s.len, &_buf);
+    for (int64_t _i = 0; _i < _s.len; _i++) {{
+        _buf[_i] = (char)tolower((unsigned char)_s.data[_i]);
+    }}
+    return _r;
+}}
+
+static inline MnStr mn_str_to_upper(MnStr _s) {{
+    if (_s.len <= 0) return mn_str_lit("", 0);
+    char* _buf = NULL;
+    MnStr _r = _mn_str_alloc(_s.len, &_buf);
+    for (int64_t _i = 0; _i < _s.len; _i++) {{
+        _buf[_i] = (char)toupper((unsigned char)_s.data[_i]);
+    }}
+    return _r;
+}}
+
+static inline bool mn_str_ends_with(MnStr _s, MnStr _suffix) {{
+    if (_suffix.len > _s.len) return false;
+    if (_suffix.len == 0) return true;
+    return memcmp(_s.data + (_s.len - _suffix.len), _suffix.data, (size_t)_suffix.len) == 0;
+}}
+
 typedef struct MnOpt_MnStr MnOpt_MnStr;
 struct MnOpt_MnStr {{
     bool is_some;
@@ -1809,6 +2148,37 @@ static inline void mn_drop_MnOpt_MnStr(MnOpt_MnStr _v) {{
     if (_v.is_some) mn_drop_MnStr(_v.val);
 }}
 
+static inline int64_t _mn_utf8_char_len(unsigned char _b) {{
+    if ((_b & 0x80) == 0) return 1;
+    if ((_b & 0xE0) == 0xC0) return 2;
+    if ((_b & 0xF0) == 0xE0) return 3;
+    if ((_b & 0xF8) == 0xF0) return 4;
+    return 1;
+}}
+
+static inline MnOpt_MnStr mn_str_char_at(MnStr _s, int64_t _idx) {{
+    MnOpt_MnStr _r = {{0}};
+    if (_idx < 0 || _s.len <= 0 || _s.data == NULL) {{
+        _r.is_some = false;
+        return _r;
+    }}
+    int64_t _pos = 0;
+    int64_t _cur = 0;
+    while (_pos < _s.len) {{
+        int64_t _clen = _mn_utf8_char_len((unsigned char)_s.data[_pos]);
+        if (_pos + _clen > _s.len) _clen = _s.len - _pos;
+        if (_cur == _idx) {{
+            _r.is_some = true;
+            _r.val = mn_str_new_copy(_s.data + _pos, _clen);
+            return _r;
+        }}
+        _pos += _clen;
+        _cur++;
+    }}
+    _r.is_some = false;
+    return _r;
+}}
+
 typedef struct MnOpt_int64_t MnOpt_int64_t;
 struct MnOpt_int64_t {{
     bool is_some;
@@ -1821,6 +2191,28 @@ static inline MnOpt_int64_t mn_retain_MnOpt_int64_t(MnOpt_int64_t _v) {{
 
 static inline void mn_drop_MnOpt_int64_t(MnOpt_int64_t _v) {{
     (void)_v;
+}}
+
+static inline MnOpt_int64_t mn_str_index_of(MnStr _s, MnStr _sub) {{
+    MnOpt_int64_t _r = {{0}};
+    if (_sub.len == 0) {{
+        _r.is_some = true;
+        _r.val = 0;
+        return _r;
+    }}
+    if (_sub.len > _s.len) {{
+        _r.is_some = false;
+        return _r;
+    }}
+    for (int64_t _i = 0; _i <= _s.len - _sub.len; _i++) {{
+        if (memcmp(_s.data + _i, _sub.data, (size_t)_sub.len) == 0) {{
+            _r.is_some = true;
+            _r.val = _i;
+            return _r;
+        }}
+    }}
+    _r.is_some = false;
+    return _r;
 }}
 
 static inline MnOpt_int64_t mn_int_div(int64_t _a, int64_t _b) {{
@@ -1930,7 +2322,49 @@ static inline uint8_t mn_io_print(MnCtx* _ctx, MnStr _s) {{
     if (_s.len > 0 && _s.data != NULL) {{
         fwrite(_s.data, 1, (size_t)_s.len, stdout);
     }}
+    fflush(stdout);
     return 0;
+}}
+
+static inline uint8_t mn_io_flush(MnCtx* _ctx) {{
+    (void)_ctx;
+    fflush(stdout);
+    return 0;
+}}
+
+static inline MnOpt_MnStr mn_io_read_line(MnCtx* _ctx) {{
+    (void)_ctx;
+    fflush(stdout);
+    MnOpt_MnStr _r = {{0}};
+    size_t _cap = 128;
+    size_t _len = 0;
+    char* _buf = (char*)malloc(_cap);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    int _ch = 0;
+    bool _saw = false;
+    while ((_ch = fgetc(stdin)) != EOF) {{
+        _saw = true;
+        if (_ch == '\n') break;
+        if (_len + 1 >= _cap) {{
+            _cap *= 2;
+            char* _nb = (char*)realloc(_buf, _cap);
+            if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+            _buf = _nb;
+        }}
+        _buf[_len++] = (char)_ch;
+    }}
+    if (!_saw) {{
+        free(_buf);
+        _r.is_some = false;
+        return _r;
+    }}
+    if (_len > 0 && _buf[_len - 1] == '\r') {{
+        _len--;
+    }}
+    _r.is_some = true;
+    _r.val = mn_str_new_copy(_buf, (int64_t)_len);
+    free(_buf);
+    return _r;
 }}
 
 static inline uint8_t mn_io_eprintln(MnCtx* _ctx, MnStr _s) {{
@@ -1949,6 +2383,36 @@ static inline int64_t mn_clock_now_ms(MnCtx* _ctx) {{
     struct timespec _ts;
     clock_gettime(CLOCK_REALTIME, &_ts);
     return (int64_t)_ts.tv_sec * 1000LL + (int64_t)(_ts.tv_nsec / 1000000LL);
+}}
+
+static inline MnStr mn_clock_format_utc(MnCtx* _ctx, int64_t _ms) {{
+    (void)_ctx;
+    time_t _sec = (time_t)(_ms / 1000LL);
+    struct tm _tm;
+    gmtime_r(&_sec, &_tm);
+    char _buf[64];
+    size_t _n = strftime(_buf, sizeof(_buf), "%Y-%m-%dT%H:%M:%SZ", &_tm);
+    return mn_str_new_copy(_buf, (int64_t)_n);
+}}
+
+static inline MnStr mn_clock_format_local(MnCtx* _ctx, int64_t _ms) {{
+    (void)_ctx;
+    time_t _sec = (time_t)(_ms / 1000LL);
+    struct tm _tm;
+    localtime_r(&_sec, &_tm);
+    char _buf[64];
+    size_t _n = strftime(_buf, sizeof(_buf), "%Y-%m-%d %H:%M:%S", &_tm);
+    return mn_str_new_copy(_buf, (int64_t)_n);
+}}
+
+static inline uint8_t mn_clock_sleep_ms(MnCtx* _ctx, int64_t _ms) {{
+    (void)_ctx;
+    if (_ms <= 0) return 0;
+    struct timespec _req;
+    _req.tv_sec = (time_t)(_ms / 1000LL);
+    _req.tv_nsec = (long)((_ms % 1000LL) * 1000000LL);
+    nanosleep(&_req, NULL);
+    return 0;
 }}
 
 static inline int64_t mn_rand_int(MnCtx* _ctx, int64_t _lo, int64_t _hi) {{
@@ -2037,6 +2501,63 @@ static inline void mn_drop_MnDbConn(MnDbConn _c) {
             );
         }
 
+        if self.has_tcp {
+            self.out.push_str(
+                r#"typedef struct {
+    _Atomic int64_t refs;
+    int fd;
+} _MnTcpCore;
+
+typedef struct {
+    _MnTcpCore* core;
+} MnTcpConn;
+
+typedef struct {
+    _MnTcpCore* core;
+} MnTcpListener;
+
+static inline MnTcpConn mn_retain_MnTcpConn(MnTcpConn _c) {
+    if (_c.core != NULL) {
+        __atomic_add_fetch(&_c.core->refs, 1, __ATOMIC_RELAXED);
+    }
+    return _c;
+}
+
+static inline void mn_drop_MnTcpConn(MnTcpConn _c) {
+    if (_c.core != NULL) {
+        if (__atomic_sub_fetch(&_c.core->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (_c.core->fd >= 0) {
+                close(_c.core->fd);
+                _c.core->fd = -1;
+            }
+            free(_c.core);
+        }
+    }
+}
+
+static inline MnTcpListener mn_retain_MnTcpListener(MnTcpListener _l) {
+    if (_l.core != NULL) {
+        __atomic_add_fetch(&_l.core->refs, 1, __ATOMIC_RELAXED);
+    }
+    return _l;
+}
+
+static inline void mn_drop_MnTcpListener(MnTcpListener _l) {
+    if (_l.core != NULL) {
+        if (__atomic_sub_fetch(&_l.core->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (_l.core->fd >= 0) {
+                close(_l.core->fd);
+                _l.core->fd = -1;
+            }
+            free(_l.core);
+        }
+    }
+}
+
+"#,
+            );
+        }
+
         if self.has_concurrency {
             self.out.push_str(
                 r#"typedef struct {
@@ -2091,6 +2612,9 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
         if self.has_http {
             names.insert("MnS_HttpReq".to_string());
             names.insert("MnS_HttpRes".to_string());
+        }
+        if self.has_process {
+            names.insert("MnS_ProcessOut".to_string());
         }
         for id in self.fn_types.keys() {
             names.insert(id.clone());
@@ -2602,6 +3126,9 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
         if self.has_http {
             all.insert("MnS_HttpReq".to_string(), Type::Struct("HttpReq".into()));
             all.insert("MnS_HttpRes".to_string(), Type::Struct("HttpRes".into()));
+        }
+        if self.has_process {
+            all.insert("MnS_ProcessOut".to_string(), Type::Struct("ProcessOut".into()));
         }
         for (id, (params, ret)) in &self.fn_types {
             all.insert(
@@ -3139,11 +3666,28 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
             let opt_t = format!("MnOpt_{id}");
             let ret_push = self.retain_expr(&inner, "_v");
             let ret_get = self.retain_expr(&inner, "_l.data[_i]");
+            let ret_slice = self.retain_expr(&inner, "_l.data[_start + _i]");
+            let drop_old = self.drop_stmt(&inner, "_l->data[_i]").unwrap_or_default();
 
             let _ = writeln!(
                 self.out,
                 r#"static inline MnList_{id} mn_list_{id}_new(void) {{
     MnList_{id} _l = {{ NULL, 0, 0 }};
+    return _l;
+}}
+
+static inline MnList_{id} mn_list_{id}_filled(int64_t _n, {ct} _v) {{
+    MnList_{id} _l = {{ NULL, 0, 0 }};
+    if (_n <= 0) {{
+        return _l;
+    }}
+    _l.data = ({ct}*)malloc((size_t)_n * sizeof({ct}));
+    if (!_l.data) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _l.len = _n;
+    _l.cap = _n;
+    for (int64_t _i = 0; _i < _n; _i++) {{
+        _l.data[_i] = {ret_push};
+    }}
     return _l;
 }}
 
@@ -3162,6 +3706,15 @@ static inline void mn_list_{id}_push(MnList_{id}* _l, {ct} _v) {{
     _l->data[_l->len++] = {ret_push};
 }}
 
+static inline bool mn_list_{id}_set(MnList_{id}* _l, int64_t _i, {ct} _v) {{
+    if (_i < 0 || _i >= _l->len) {{
+        return false;
+    }}
+    {drop_old}
+    _l->data[_i] = {ret_push};
+    return true;
+}}
+
 static inline {opt_t} mn_list_{id}_get(MnList_{id} _l, int64_t _i) {{
     {opt_t} _r = {{0}};
     if (_i < 0 || _i >= _l.len) {{
@@ -3175,6 +3728,22 @@ static inline {opt_t} mn_list_{id}_get(MnList_{id} _l, int64_t _i) {{
 
 static inline int64_t mn_list_{id}_len(MnList_{id} _l) {{
     return _l.len;
+}}
+
+static inline MnList_{id} mn_list_{id}_slice(MnList_{id} _l, int64_t _start, int64_t _end) {{
+    MnList_{id} _out = {{ NULL, 0, 0 }};
+    if (_start < 0) _start = 0;
+    if (_end > _l.len) _end = _l.len;
+    if (_end <= _start) return _out;
+    int64_t _n = _end - _start;
+    _out.data = ({ct}*)malloc((size_t)_n * sizeof({ct}));
+    if (!_out.data) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _out.len = _n;
+    _out.cap = _n;
+    for (int64_t _i = 0; _i < _n; _i++) {{
+        _out.data[_i] = {ret_slice};
+    }}
+    return _out;
 }}
 "#
             );
@@ -3536,10 +4105,37 @@ static inline {tc} mn_task_{tid}_join(MnTask_{tid} _t) {{
     }
 
     fn emit_stdlib_helpers(&mut self) {
+        if self.lists.contains_key("uint8_t") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnList_uint8_t mn_str_bytes(MnStr _s) {{
+    MnList_uint8_t _out = mn_list_uint8_t_new();
+    for (int64_t _i = 0; _i < _s.len; _i++) {{
+        mn_list_uint8_t_push(&_out, (uint8_t)_s.data[_i]);
+    }}
+    return _out;
+}}
+"#
+            );
+        }
         if self.lists.contains_key("MnStr") {
             let _ = writeln!(
                 self.out,
-                r#"static inline MnList_MnStr mn_env_args(MnCtx* _ctx) {{
+                r#"static inline MnList_MnStr mn_str_chars(MnStr _s) {{
+    MnList_MnStr _out = mn_list_MnStr_new();
+    int64_t _pos = 0;
+    while (_pos < _s.len) {{
+        int64_t _clen = _mn_utf8_char_len((unsigned char)_s.data[_pos]);
+        if (_pos + _clen > _s.len) _clen = _s.len - _pos;
+        MnStr _ch = mn_str_new_copy(_s.data + _pos, _clen);
+        mn_list_MnStr_push(&_out, _ch);
+        mn_drop_MnStr(_ch);
+        _pos += _clen;
+    }}
+    return _out;
+}}
+
+static inline MnList_MnStr mn_env_args(MnCtx* _ctx) {{
     MnList_MnStr _out = mn_list_MnStr_new();
     if (_ctx == NULL || _ctx->argv == NULL) return _out;
     for (int _i = 1; _i < _ctx->argc; _i++) {{
@@ -3747,8 +4343,46 @@ static inline MnList_MnStr mn_str_lines(MnStr _s) {{
             );
         }
 
+        if self.results.contains_key("double_MnStr") {
+            let _ = writeln!(
+                self.out,
+                r#"static inline MnRes_double_MnStr mn_float_parse(MnStr _s) {{
+    MnRes_double_MnStr _r = {{0}};
+    MnStr _t = mn_str_trim(_s);
+    if (_t.len == 0) {{
+        mn_drop_MnStr(_t);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("empty float string", 18);
+        return _r;
+    }}
+    char* _buf = (char*)malloc((size_t)_t.len + 1);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_buf, _t.data, (size_t)_t.len);
+    _buf[_t.len] = '\0';
+    mn_drop_MnStr(_t);
+    char* _end = NULL;
+    errno = 0;
+    double _val = strtod(_buf, &_end);
+    bool _ok = (errno != ERANGE && _end != _buf && *_end == '\0');
+    free(_buf);
+    if (!_ok) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("invalid float", 13);
+        return _r;
+    }}
+    _r.is_err = false;
+    _r.val.ok = _val;
+    return _r;
+}}
+"#
+            );
+        }
+
         if self.has_net {
             self.emit_net_helpers();
+        }
+        if self.has_tcp {
+            self.emit_tcp_helpers();
         }
         if self.has_http {
             self.emit_http_helpers();
@@ -3756,6 +4390,709 @@ static inline MnList_MnStr mn_str_lines(MnStr _s) {{
         if self.checked.needs_sqlite {
             self.emit_sqlite_helpers();
         }
+        if self.has_regex {
+            self.emit_regex_helpers();
+        }
+        if self.has_csv {
+            self.emit_csv_helpers();
+        }
+        if self.checked.needs_zlib {
+            self.emit_zlib_helpers();
+        }
+        if self.has_process {
+            self.emit_process_helpers();
+        }
+    }
+
+    fn emit_tcp_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnRes_MnTcpConn_MnStr mn_net_tcp_connect(MnCtx* _ctx, MnStr _host, int64_t _port) {{
+    (void)_ctx;
+    MnRes_MnTcpConn_MnStr _r = {{0}};
+    if (_host.len <= 0 || _port < 1 || _port > 65535) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("invalid host or port", 20);
+        return _r;
+    }}
+    char* _hbuf = (char*)malloc((size_t)_host.len + 1);
+    if (!_hbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_hbuf, _host.data, (size_t)_host.len);
+    _hbuf[_host.len] = '\0';
+    char _pbuf[16];
+    snprintf(_pbuf, sizeof(_pbuf), "%lld", (long long)_port);
+    struct addrinfo _hints;
+    memset(&_hints, 0, sizeof(_hints));
+    _hints.ai_family = AF_UNSPEC;
+    _hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* _res = NULL;
+    int _gai = getaddrinfo(_hbuf, _pbuf, &_hints, &_res);
+    free(_hbuf);
+    if (_gai != 0 || _res == NULL) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP DNS resolution failed", 25);
+        return _r;
+    }}
+    int _fd = -1;
+    for (struct addrinfo* _rp = _res; _rp != NULL; _rp = _rp->ai_next) {{
+        _fd = socket(_rp->ai_family, _rp->ai_socktype, _rp->ai_protocol);
+        if (_fd < 0) continue;
+        if (connect(_fd, _rp->ai_addr, _rp->ai_addrlen) == 0) break;
+        close(_fd);
+        _fd = -1;
+    }}
+    freeaddrinfo(_res);
+    if (_fd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP connect failed", 18);
+        return _r;
+    }}
+    _MnTcpCore* _core = (_MnTcpCore*)calloc(1, sizeof(_MnTcpCore));
+    if (!_core) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _core->refs = 1;
+    _core->fd = _fd;
+    MnTcpConn _conn = {{ _core }};
+    _r.is_err = false;
+    _r.val.ok = _conn;
+    return _r;
+}}
+
+static inline MnRes_MnTcpListener_MnStr mn_net_tcp_listen(MnCtx* _ctx, int64_t _port) {{
+    (void)_ctx;
+    MnRes_MnTcpListener_MnStr _r = {{0}};
+    if (_port < 1 || _port > 65535) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("invalid TCP port", 16);
+        return _r;
+    }}
+    int _fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (_fd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP socket failed", 17);
+        return _r;
+    }}
+    int _opt = 1;
+    setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, &_opt, sizeof(_opt));
+    struct sockaddr_in _addr;
+    memset(&_addr, 0, sizeof(_addr));
+    _addr.sin_family = AF_INET;
+    _addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    _addr.sin_port = htons((uint16_t)_port);
+    if (bind(_fd, (struct sockaddr*)&_addr, sizeof(_addr)) < 0 || listen(_fd, 64) < 0) {{
+        close(_fd);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP bind/listen failed", 22);
+        return _r;
+    }}
+    _MnTcpCore* _core = (_MnTcpCore*)calloc(1, sizeof(_MnTcpCore));
+    if (!_core) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _core->refs = 1;
+    _core->fd = _fd;
+    MnTcpListener _lst = {{ _core }};
+    _r.is_err = false;
+    _r.val.ok = _lst;
+    return _r;
+}}
+
+static inline MnRes_MnTcpConn_MnStr mn_tcp_listener_accept(MnCtx* _ctx, MnTcpListener _l) {{
+    (void)_ctx;
+    MnRes_MnTcpConn_MnStr _r = {{0}};
+    if (_l.core == NULL || _l.core->fd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP listener closed", 19);
+        return _r;
+    }}
+    int _cfd = accept(_l.core->fd, NULL, NULL);
+    if (_cfd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP accept failed", 17);
+        return _r;
+    }}
+    _MnTcpCore* _core = (_MnTcpCore*)calloc(1, sizeof(_MnTcpCore));
+    if (!_core) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _core->refs = 1;
+    _core->fd = _cfd;
+    MnTcpConn _conn = {{ _core }};
+    _r.is_err = false;
+    _r.val.ok = _conn;
+    return _r;
+}}
+
+static inline uint8_t mn_tcp_listener_close(MnCtx* _ctx, MnTcpListener _l) {{
+    (void)_ctx;
+    if (_l.core != NULL && _l.core->fd >= 0) {{
+        close(_l.core->fd);
+        _l.core->fd = -1;
+    }}
+    return 0;
+}}
+
+static inline MnRes_uint8_t_MnStr mn_tcp_conn_write_str(MnCtx* _ctx, MnTcpConn _c, MnStr _data) {{
+    (void)_ctx;
+    MnRes_uint8_t_MnStr _r = {{0}};
+    if (_c.core == NULL || _c.core->fd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP connection closed", 21);
+        return _r;
+    }}
+    size_t _sent = 0;
+    while (_sent < (size_t)_data.len) {{
+        ssize_t _w = send(_c.core->fd, _data.data + _sent, (size_t)_data.len - _sent, 0);
+        if (_w <= 0) {{
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("TCP send failed", 15);
+            return _r;
+        }}
+        _sent += (size_t)_w;
+    }}
+    _r.is_err = false;
+    _r.val.ok = 0;
+    return _r;
+}}
+
+static inline MnRes_MnStr_MnStr mn_tcp_conn_read_str(MnCtx* _ctx, MnTcpConn _c, int64_t _max_bytes) {{
+    (void)_ctx;
+    MnRes_MnStr_MnStr _r = {{0}};
+    if (_c.core == NULL || _c.core->fd < 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP connection closed", 21);
+        return _r;
+    }}
+    if (_max_bytes <= 0) {{
+        _r.is_err = false;
+        _r.val.ok = mn_str_lit("", 0);
+        return _r;
+    }}
+    char* _buf = (char*)malloc((size_t)_max_bytes);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    ssize_t _nr = recv(_c.core->fd, _buf, (size_t)_max_bytes, 0);
+    if (_nr < 0) {{
+        free(_buf);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("TCP recv failed", 15);
+        return _r;
+    }}
+    _r.is_err = false;
+    _r.val.ok = mn_str_new_copy(_buf, (int64_t)_nr);
+    free(_buf);
+    return _r;
+}}
+
+static inline uint8_t mn_tcp_conn_close(MnCtx* _ctx, MnTcpConn _c) {{
+    (void)_ctx;
+    if (_c.core != NULL && _c.core->fd >= 0) {{
+        close(_c.core->fd);
+        _c.core->fd = -1;
+    }}
+    return 0;
+}}
+"#
+        );
+    }
+
+    fn emit_regex_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline char* _mn_cstr_dup(MnStr _s) {{
+    char* _b = (char*)malloc((size_t)_s.len + 1);
+    if (!_b) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    if (_s.len > 0 && _s.data != NULL) memcpy(_b, _s.data, (size_t)_s.len);
+    _b[_s.len] = '\0';
+    return _b;
+}}
+
+static inline MnStr _mn_regerror_str(int _rc, const regex_t* _re) {{
+    char _ebuf[256];
+    regerror(_rc, _re, _ebuf, sizeof(_ebuf));
+    return mn_str_new_copy(_ebuf, (int64_t)strlen(_ebuf));
+}}
+
+static inline MnRes_bool_MnStr mn_regex_is_match(MnStr _pat, MnStr _txt) {{
+    MnRes_bool_MnStr _r = {{0}};
+    char* _p = _mn_cstr_dup(_pat);
+    char* _t = _mn_cstr_dup(_txt);
+    regex_t _re;
+    int _rc = regcomp(&_re, _p, REG_EXTENDED | REG_NOSUB);
+    free(_p);
+    if (_rc != 0) {{
+        free(_t);
+        _r.is_err = true;
+        _r.val.err = _mn_regerror_str(_rc, &_re);
+        regfree(&_re);
+        return _r;
+    }}
+    int _mrc = regexec(&_re, _t, 0, NULL, 0);
+    free(_t);
+    regfree(&_re);
+    _r.is_err = false;
+    _r.val.ok = (_mrc == 0);
+    return _r;
+}}
+
+static inline MnRes_MnOpt_MnStr_MnStr mn_regex_find(MnStr _pat, MnStr _txt) {{
+    MnRes_MnOpt_MnStr_MnStr _r = {{0}};
+    char* _p = _mn_cstr_dup(_pat);
+    char* _t = _mn_cstr_dup(_txt);
+    regex_t _re;
+    int _rc = regcomp(&_re, _p, REG_EXTENDED);
+    free(_p);
+    if (_rc != 0) {{
+        free(_t);
+        _r.is_err = true;
+        _r.val.err = _mn_regerror_str(_rc, &_re);
+        regfree(&_re);
+        return _r;
+    }}
+    regmatch_t _m;
+    int _mrc = regexec(&_re, _t, 1, &_m, 0);
+    _r.is_err = false;
+    if (_mrc == 0 && _m.rm_so >= 0 && _m.rm_eo >= _m.rm_so) {{
+        _r.val.ok.is_some = true;
+        _r.val.ok.val = mn_str_new_copy(_t + _m.rm_so, (int64_t)(_m.rm_eo - _m.rm_so));
+    }} else {{
+        _r.val.ok.is_some = false;
+    }}
+    free(_t);
+    regfree(&_re);
+    return _r;
+}}
+
+static inline MnRes_MnList_MnStr_MnStr mn_regex_find_all(MnStr _pat, MnStr _txt) {{
+    MnRes_MnList_MnStr_MnStr _r = {{0}};
+    char* _p = _mn_cstr_dup(_pat);
+    char* _t = _mn_cstr_dup(_txt);
+    regex_t _re;
+    int _rc = regcomp(&_re, _p, REG_EXTENDED);
+    free(_p);
+    if (_rc != 0) {{
+        free(_t);
+        _r.is_err = true;
+        _r.val.err = _mn_regerror_str(_rc, &_re);
+        regfree(&_re);
+        return _r;
+    }}
+    MnList_MnStr _out = mn_list_MnStr_new();
+    int64_t _off = 0;
+    int64_t _tlen = (int64_t)strlen(_t);
+    while (_off <= _tlen) {{
+        regmatch_t _m;
+        int _eflags = (_off > 0) ? REG_NOTBOL : 0;
+        if (regexec(&_re, _t + _off, 1, &_m, _eflags) != 0) break;
+        if (_m.rm_so < 0 || _m.rm_eo < _m.rm_so) break;
+        MnStr _item = mn_str_new_copy(_t + _off + _m.rm_so, (int64_t)(_m.rm_eo - _m.rm_so));
+        mn_list_MnStr_push(&_out, _item);
+        mn_drop_MnStr(_item);
+        if (_m.rm_eo == 0) {{
+            _off += 1;
+        }} else {{
+            _off += (int64_t)_m.rm_eo;
+        }}
+    }}
+    free(_t);
+    regfree(&_re);
+    _r.is_err = false;
+    _r.val.ok = _out;
+    return _r;
+}}
+
+static inline MnRes_MnStr_MnStr mn_regex_replace(MnStr _pat, MnStr _txt, MnStr _rep) {{
+    MnRes_MnStr_MnStr _r = {{0}};
+    char* _p = _mn_cstr_dup(_pat);
+    char* _t = _mn_cstr_dup(_txt);
+    regex_t _re;
+    int _rc = regcomp(&_re, _p, REG_EXTENDED);
+    free(_p);
+    if (_rc != 0) {{
+        free(_t);
+        _r.is_err = true;
+        _r.val.err = _mn_regerror_str(_rc, &_re);
+        regfree(&_re);
+        return _r;
+    }}
+    size_t _cap = (size_t)_txt.len + 64;
+    size_t _len = 0;
+    char* _buf = (char*)malloc(_cap);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    int64_t _off = 0;
+    int64_t _tlen = (int64_t)strlen(_t);
+    while (_off <= _tlen) {{
+        regmatch_t _m;
+        int _eflags = (_off > 0) ? REG_NOTBOL : 0;
+        if (regexec(&_re, _t + _off, 1, &_m, _eflags) != 0 || _m.rm_so < 0 || _m.rm_eo < _m.rm_so) {{
+            int64_t _rem = _tlen - _off;
+            if (_len + (size_t)_rem >= _cap) {{
+                _cap = _len + (size_t)_rem + 16;
+                char* _nb = (char*)realloc(_buf, _cap);
+                if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _buf = _nb;
+            }}
+            if (_rem > 0) {{
+                memcpy(_buf + _len, _t + _off, (size_t)_rem);
+                _len += (size_t)_rem;
+            }}
+            break;
+        }}
+        int64_t _pre = (int64_t)_m.rm_so;
+        size_t _need = _len + (size_t)_pre + (size_t)_rep.len + 2;
+        if (_need >= _cap) {{
+            _cap = _need * 2;
+            char* _nb = (char*)realloc(_buf, _cap);
+            if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+            _buf = _nb;
+        }}
+        if (_pre > 0) {{
+            memcpy(_buf + _len, _t + _off, (size_t)_pre);
+            _len += (size_t)_pre;
+        }}
+        if (_rep.len > 0 && _rep.data != NULL) {{
+            memcpy(_buf + _len, _rep.data, (size_t)_rep.len);
+            _len += (size_t)_rep.len;
+        }}
+        if (_m.rm_eo == 0) {{
+            if (_off < _tlen) {{
+                _buf[_len++] = _t[_off];
+            }}
+            _off += 1;
+        }} else {{
+            _off += (int64_t)_m.rm_eo;
+        }}
+    }}
+    free(_t);
+    regfree(&_re);
+    _r.is_err = false;
+    _r.val.ok = mn_str_new_copy(_buf, (int64_t)_len);
+    free(_buf);
+    return _r;
+}}
+"#
+        );
+    }
+
+    fn emit_csv_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnList_MnList_MnStr mn_csv_parse(MnStr _raw) {{
+    MnList_MnList_MnStr _rows = mn_list_MnList_MnStr_new();
+    if (_raw.len <= 0 || _raw.data == NULL) return _rows;
+    MnList_MnStr _row = mn_list_MnStr_new();
+    size_t _fcap = 64;
+    size_t _flen = 0;
+    char* _fbuf = (char*)malloc(_fcap);
+    if (!_fbuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    bool _in_quotes = false;
+    bool _row_has_data = false;
+    for (int64_t _i = 0; _i < _raw.len; _i++) {{
+        char _c = _raw.data[_i];
+        if (_in_quotes) {{
+            if (_c == '"') {{
+                if (_i + 1 < _raw.len && _raw.data[_i + 1] == '"') {{
+                    if (_flen + 1 >= _fcap) {{
+                        _fcap *= 2;
+                        char* _nb = (char*)realloc(_fbuf, _fcap);
+                        if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                        _fbuf = _nb;
+                    }}
+                    _fbuf[_flen++] = '"';
+                    _i++;
+                }} else {{
+                    _in_quotes = false;
+                }}
+            }} else {{
+                if (_flen + 1 >= _fcap) {{
+                    _fcap *= 2;
+                    char* _nb = (char*)realloc(_fbuf, _fcap);
+                    if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                    _fbuf = _nb;
+                }}
+                _fbuf[_flen++] = _c;
+            }}
+        }} else {{
+            if (_c == '"' && _flen == 0) {{
+                _in_quotes = true;
+                _row_has_data = true;
+            }} else if (_c == ',') {{
+                MnStr _cell = mn_str_new_copy(_fbuf, (int64_t)_flen);
+                mn_list_MnStr_push(&_row, _cell);
+                mn_drop_MnStr(_cell);
+                _flen = 0;
+                _row_has_data = true;
+            }} else if (_c == '\n' || _c == '\r') {{
+                if (_c == '\r' && _i + 1 < _raw.len && _raw.data[_i + 1] == '\n') {{
+                    _i++;
+                }}
+                if (_row_has_data || _flen > 0) {{
+                    MnStr _cell = mn_str_new_copy(_fbuf, (int64_t)_flen);
+                    mn_list_MnStr_push(&_row, _cell);
+                    mn_drop_MnStr(_cell);
+                    mn_list_MnList_MnStr_push(&_rows, _row);
+                    mn_drop_MnList_MnStr(_row);
+                    _row = mn_list_MnStr_new();
+                }}
+                _flen = 0;
+                _row_has_data = false;
+            }} else {{
+                if (_flen + 1 >= _fcap) {{
+                    _fcap *= 2;
+                    char* _nb = (char*)realloc(_fbuf, _fcap);
+                    if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                    _fbuf = _nb;
+                }}
+                _fbuf[_flen++] = _c;
+                _row_has_data = true;
+            }}
+        }}
+    }}
+    if (_row_has_data || _flen > 0) {{
+        MnStr _cell = mn_str_new_copy(_fbuf, (int64_t)_flen);
+        mn_list_MnStr_push(&_row, _cell);
+        mn_drop_MnStr(_cell);
+        mn_list_MnList_MnStr_push(&_rows, _row);
+    }}
+    mn_drop_MnList_MnStr(_row);
+    free(_fbuf);
+    return _rows;
+}}
+
+static inline MnStr mn_csv_encode(MnList_MnList_MnStr _rows) {{
+    size_t _cap = 128;
+    size_t _len = 0;
+    char* _buf = (char*)malloc(_cap);
+    if (!_buf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    for (int64_t _r = 0; _r < _rows.len; _r++) {{
+        MnList_MnStr _row = _rows.data[_r];
+        if (_r > 0) {{
+            if (_len + 2 >= _cap) {{
+                _cap *= 2;
+                char* _nb = (char*)realloc(_buf, _cap);
+                if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _buf = _nb;
+            }}
+            _buf[_len++] = '\n';
+        }}
+        for (int64_t _c = 0; _c < _row.len; _c++) {{
+            if (_c > 0) {{
+                if (_len + 2 >= _cap) {{
+                    _cap *= 2;
+                    char* _nb = (char*)realloc(_buf, _cap);
+                    if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                    _buf = _nb;
+                }}
+                _buf[_len++] = ',';
+            }}
+            MnStr _cell = _row.data[_c];
+            bool _quote = false;
+            for (int64_t _k = 0; _k < _cell.len; _k++) {{
+                char _ch = _cell.data[_k];
+                if (_ch == ',' || _ch == '"' || _ch == '\n' || _ch == '\r') {{
+                    _quote = true;
+                    break;
+                }}
+            }}
+            size_t _need = _len + (size_t)_cell.len * 2 + 4;
+            if (_need >= _cap) {{
+                _cap = _need * 2;
+                char* _nb = (char*)realloc(_buf, _cap);
+                if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _buf = _nb;
+            }}
+            if (_quote) _buf[_len++] = '"';
+            for (int64_t _k = 0; _k < _cell.len; _k++) {{
+                char _ch = _cell.data[_k];
+                if (_ch == '"') _buf[_len++] = '"';
+                _buf[_len++] = _ch;
+            }}
+            if (_quote) _buf[_len++] = '"';
+        }}
+    }}
+    MnStr _out = mn_str_new_copy(_buf, (int64_t)_len);
+    free(_buf);
+    return _out;
+}}
+"#
+        );
+    }
+
+    fn emit_zlib_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnRes_MnList_uint8_t_MnStr mn_zlib_compress(MnStr _data) {{
+    MnRes_MnList_uint8_t_MnStr _r = {{0}};
+    uLongf _dest_len = compressBound((uLong)_data.len);
+    Bytef* _dest = (Bytef*)malloc((size_t)_dest_len);
+    if (!_dest) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    const Bytef* _src = (_data.len > 0 && _data.data != NULL) ? (const Bytef*)_data.data : (const Bytef*)"";
+    int _rc = compress2(_dest, &_dest_len, _src, (uLong)_data.len, Z_DEFAULT_COMPRESSION);
+    if (_rc != Z_OK) {{
+        free(_dest);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("zlib compress failed", 20);
+        return _r;
+    }}
+    MnList_uint8_t _out = mn_list_uint8_t_new();
+    for (uLongf _i = 0; _i < _dest_len; _i++) {{
+        mn_list_uint8_t_push(&_out, (uint8_t)_dest[_i]);
+    }}
+    free(_dest);
+    _r.is_err = false;
+    _r.val.ok = _out;
+    return _r;
+}}
+
+static inline MnRes_MnStr_MnStr mn_zlib_decompress(MnList_uint8_t _data) {{
+    MnRes_MnStr_MnStr _r = {{0}};
+    if (_data.len <= 0 || _data.data == NULL) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("empty compressed buffer", 23);
+        return _r;
+    }}
+    uLongf _cap = (uLongf)((_data.len < 16) ? 64 : _data.len * 4);
+    for (int _attempt = 0; _attempt < 16; _attempt++) {{
+        Bytef* _out = (Bytef*)malloc((size_t)_cap);
+        if (!_out) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        uLongf _olen = _cap;
+        int _rc = uncompress(_out, &_olen, (const Bytef*)_data.data, (uLong)_data.len);
+        if (_rc == Z_OK) {{
+            _r.is_err = false;
+            _r.val.ok = mn_str_new_copy((const char*)_out, (int64_t)_olen);
+            free(_out);
+            return _r;
+        }}
+        free(_out);
+        if (_rc != Z_BUF_ERROR) {{
+            _r.is_err = true;
+            _r.val.err = mn_str_lit("zlib decompress failed", 22);
+            return _r;
+        }}
+        _cap *= 2;
+    }}
+    _r.is_err = true;
+    _r.val.err = mn_str_lit("zlib output exceeded limit", 26);
+    return _r;
+}}
+"#
+        );
+    }
+
+    fn emit_process_helpers(&mut self) {
+        let _ = writeln!(
+            self.out,
+            r#"static inline MnRes_MnS_ProcessOut_MnStr mn_process_run(MnCtx* _ctx, MnStr _cmd, MnList_MnStr _args) {{
+    (void)_ctx;
+    MnRes_MnS_ProcessOut_MnStr _r = {{0}};
+    if (_cmd.len <= 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("empty command", 13);
+        return _r;
+    }}
+    int _out_pipe[2];
+    int _err_pipe[2];
+    if (pipe(_out_pipe) != 0 || pipe(_err_pipe) != 0) {{
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("pipe failed", 11);
+        return _r;
+    }}
+    char** _argv = (char**)calloc((size_t)_args.len + 2, sizeof(char*));
+    if (!_argv) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    _argv[0] = (char*)malloc((size_t)_cmd.len + 1);
+    if (!_argv[0]) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+    memcpy(_argv[0], _cmd.data, (size_t)_cmd.len);
+    _argv[0][_cmd.len] = '\0';
+    for (int64_t _i = 0; _i < _args.len; _i++) {{
+        MnStr _a = _args.data[_i];
+        _argv[_i + 1] = (char*)malloc((size_t)_a.len + 1);
+        if (!_argv[_i + 1]) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        if (_a.len > 0 && _a.data != NULL) memcpy(_argv[_i + 1], _a.data, (size_t)_a.len);
+        _argv[_i + 1][_a.len] = '\0';
+    }}
+    pid_t _pid = fork();
+    if (_pid < 0) {{
+        for (int64_t _i = 0; _i <= _args.len; _i++) free(_argv[_i]);
+        free(_argv);
+        close(_out_pipe[0]); close(_out_pipe[1]);
+        close(_err_pipe[0]); close(_err_pipe[1]);
+        _r.is_err = true;
+        _r.val.err = mn_str_lit("fork failed", 11);
+        return _r;
+    }}
+    if (_pid == 0) {{
+        close(_out_pipe[0]);
+        close(_err_pipe[0]);
+        dup2(_out_pipe[1], STDOUT_FILENO);
+        dup2(_err_pipe[1], STDERR_FILENO);
+        close(_out_pipe[1]);
+        close(_err_pipe[1]);
+        execvp(_argv[0], _argv);
+        _exit(127);
+    }}
+    for (int64_t _i = 0; _i <= _args.len; _i++) free(_argv[_i]);
+    free(_argv);
+    close(_out_pipe[1]);
+    close(_err_pipe[1]);
+
+    size_t _ocap = 256, _olen = 0;
+    char* _obuf = (char*)malloc(_ocap);
+    size_t _ecap = 256, _elen = 0;
+    char* _ebuf = (char*)malloc(_ecap);
+    if (!_obuf || !_ebuf) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+
+    struct pollfd _pfds[2];
+    _pfds[0].fd = _out_pipe[0];
+    _pfds[0].events = POLLIN;
+    _pfds[1].fd = _err_pipe[0];
+    _pfds[1].events = POLLIN;
+    while (_pfds[0].fd >= 0 || _pfds[1].fd >= 0) {{
+        int _pr = poll(_pfds, 2, -1);
+        if (_pr < 0) {{
+            if (errno == EINTR) continue;
+            break;
+        }}
+        if (_pfds[0].fd >= 0 && (_pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {{
+            if (_olen + 256 >= _ocap) {{
+                _ocap *= 2;
+                char* _nb = (char*)realloc(_obuf, _ocap);
+                if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _obuf = _nb;
+            }}
+            ssize_t _n = read(_pfds[0].fd, _obuf + _olen, _ocap - _olen);
+            if (_n > 0) {{
+                _olen += (size_t)_n;
+            }} else {{
+                close(_pfds[0].fd);
+                _pfds[0].fd = -1;
+            }}
+        }}
+        if (_pfds[1].fd >= 0 && (_pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {{
+            if (_elen + 256 >= _ecap) {{
+                _ecap *= 2;
+                char* _nb = (char*)realloc(_ebuf, _ecap);
+                if (!_nb) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+                _ebuf = _nb;
+            }}
+            ssize_t _n = read(_pfds[1].fd, _ebuf + _elen, _ecap - _elen);
+            if (_n > 0) {{
+                _elen += (size_t)_n;
+            }} else {{
+                close(_pfds[1].fd);
+                _pfds[1].fd = -1;
+            }}
+        }}
+    }}
+    if (_pfds[0].fd >= 0) close(_pfds[0].fd);
+    if (_pfds[1].fd >= 0) close(_pfds[1].fd);
+
+    int _status = 0;
+    waitpid(_pid, &_status, 0);
+    int64_t _code = WIFEXITED(_status) ? (int64_t)WEXITSTATUS(_status) : -1LL;
+    _r.is_err = false;
+    _r.val.ok.mn_f_code = _code;
+    _r.val.ok.mn_f_stdout = mn_str_new_copy(_obuf, (int64_t)_olen);
+    _r.val.ok.mn_f_stderr = mn_str_new_copy(_ebuf, (int64_t)_elen);
+    free(_obuf);
+    free(_ebuf);
+    return _r;
+}}
+"#
+        );
     }
 
     fn emit_net_helpers(&mut self) {
@@ -5607,6 +6944,14 @@ static inline bool _mn_j_skip_value(_MnJCur* _c, MnStr* _err) {
             Type::Byte => "uint8_t".to_string(),
             Type::Float => "double".to_string(),
             Type::Bool => "bool".to_string(),
+            Type::List(inner) if !is_ret => {
+                let elem_canon = self.canonical_type(&inner);
+                if matches!(elem_canon, Type::Float | Type::Int | Type::Int32 | Type::Byte) {
+                    format!("{}*", self.c_type(&elem_canon))
+                } else {
+                    self.c_type(&Type::List(inner))
+                }
+            }
             Type::Unit | Type::Unknown => {
                 if is_ret {
                     "void".to_string()
@@ -5668,17 +7013,28 @@ static inline bool _mn_j_skip_value(_MnJCur* _c, MnStr* _err) {
             let mut call_args = Vec::new();
             for (idx, (pn, pty)) in esig.params.iter().enumerate() {
                 let pvar = format!("mn_v_{}", sanitize_ident(pn));
-                if self.canonical_type(pty) == Type::Str {
-                    let buf_var = format!("_cstr_{}", idx);
-                    let _ = writeln!(
-                        self.out,
-                        "    char* {0} = (char*)malloc((size_t){1}.len + 1);\n    if (!{0}) {{ fprintf(stderr, \"out of memory\\n\"); exit(1); }}\n    if ({1}.len > 0 && {1}.data != NULL) memcpy({0}, {1}.data, (size_t){1}.len);\n    {0}[{1}.len] = '\\0';",
-                        buf_var, pvar
-                    );
-                    str_bufs.push(buf_var.clone());
-                    call_args.push(buf_var);
-                } else {
-                    call_args.push(pvar);
+                match self.canonical_type(pty) {
+                    Type::Str => {
+                        let buf_var = format!("_cstr_{}", idx);
+                        let _ = writeln!(
+                            self.out,
+                            "    char* {0} = (char*)malloc((size_t){1}.len + 1);\n    if (!{0}) {{ fprintf(stderr, \"out of memory\\n\"); exit(1); }}\n    if ({1}.len > 0 && {1}.data != NULL) memcpy({0}, {1}.data, (size_t){1}.len);\n    {0}[{1}.len] = '\\0';",
+                            buf_var, pvar
+                        );
+                        str_bufs.push(buf_var.clone());
+                        call_args.push(buf_var);
+                    }
+                    Type::List(inner)
+                        if matches!(
+                            self.canonical_type(&inner),
+                            Type::Float | Type::Int | Type::Int32 | Type::Byte
+                        ) =>
+                    {
+                        call_args.push(format!("{}.data", pvar));
+                    }
+                    _ => {
+                        call_args.push(pvar);
+                    }
                 }
             }
             let ret_canon = self.canonical_type(&esig.ret);
@@ -6425,7 +7781,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.cg
             .checked
             .node_types
-            .get(&(span.start, span.end))
+            .get(&(span.file_id, span.start, span.end))
             .map(|t| self.subst_type(t))
     }
 
@@ -6437,7 +7793,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.cg
             .checked
             .node_errors
-            .get(&(span.start, span.end))
+            .get(&(span.file_id, span.start, span.end))
             .map(|t| self.subst_type(t))
     }
 
@@ -6446,7 +7802,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .cg
             .checked
             .generic_calls
-            .get(&(call_expr.span.start, call_expr.span.end))
+            .get(&(call_expr.span.file_id, call_expr.span.start, call_expr.span.end))
         {
             return args.iter().map(|a| self.subst_type(a)).collect();
         }
@@ -6458,7 +7814,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 .cg
                 .checked
                 .generic_calls
-                .get(&(callee.span.start, callee.span.end))
+                .get(&(callee.span.file_id, callee.span.start, callee.span.end))
             {
                 return args.iter().map(|a| self.subst_type(a)).collect();
             }
@@ -6531,7 +7887,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .cg
                     .checked
                     .generic_calls
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                 {
                     let sub: Vec<Type> = gargs.iter().map(|a| self.subst_type(a)).collect();
                     return Type::GenericStruct(name.clone(), sub);
@@ -6549,17 +7905,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 UnaryOp::Not => Type::Bool,
                 UnaryOp::Neg => self.expr_type(inner),
             },
-            ExprKind::Binary { op, left, .. } => match op {
-                BinOp::Eq
-                | BinOp::Neq
-                | BinOp::Lt
-                | BinOp::Lte
-                | BinOp::Gt
-                | BinOp::Gte
-                | BinOp::And
-                | BinOp::Or => Type::Bool,
-                _ => self.expr_type(left),
-            },
+            ExprKind::Binary { op, left, .. } => {
+                if let Some((tname, mname)) = self
+                    .cg
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                {
+                    if let Some(t) = self.raw_node_type(expr.span) {
+                        return self.cg.canonical_type(&t);
+                    }
+                    if let Some(msig) = self
+                        .cg
+                        .checked
+                        .methods
+                        .get(&(tname.clone(), mname.clone()))
+                    {
+                        return self.cg.canonical_type(&self.subst_type(&msig.ret));
+                    }
+                }
+                match op {
+                    BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Lte
+                    | BinOp::Gt
+                    | BinOp::Gte
+                    | BinOp::And
+                    | BinOp::Or => Type::Bool,
+                    _ => self.expr_type(left),
+                }
+            }
             ExprKind::Call {
                 callee, type_args, ..
             } => {
@@ -6567,12 +7943,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .cg
                     .checked
                     .method_targets
-                    .get(&(expr.span.start, expr.span.end))
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                     .or_else(|| {
                         self.cg
                             .checked
                             .method_targets
-                            .get(&(callee.span.start, callee.span.end))
+                            .get(&(callee.span.file_id, callee.span.start, callee.span.end))
                     })
                 {
                     if let Some(msig) = self
@@ -6826,11 +8202,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 .first()
                 .map(|e| Type::List(Box::new(self.expr_type(e))))
                 .unwrap_or(Type::Unknown),
+            ExprKind::FStr(_) => Type::Str,
             ExprKind::Index { base, .. } => match self.expr_type(base) {
                 Type::List(inner) => Type::Option(inner),
                 Type::Map(_, v) => Type::Option(v),
+                Type::Str => Type::Option(Box::new(Type::Str)),
                 _ => Type::Unknown,
             },
+            ExprKind::IndexMulti { .. } => Type::Unknown,
+            ExprKind::Slice { base, .. } => self.expr_type(base),
             ExprKind::Closure {
                 params,
                 ret_type,
@@ -7051,19 +8431,40 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             Stmt::Assign { target, value, .. } => {
-                self.push_temp_frame();
-                let target_ty = self.expr_type(target);
-                let val_c = self.emit_expr(value);
-                let new_val = self.take_or_retain(&val_c, &target_ty);
-                let lhs = self.emit_lvalue(target);
-                let new_tmp = self.fresh_tmp();
-                let c_ty = self.cg.c_type(&target_ty);
-                self.emit_line(&format!("{} {} = {};", c_ty, new_tmp, new_val));
-                if let Some(ds) = self.cg.drop_stmt(&target_ty, &lhs) {
-                    self.emit_line(&ds);
+                match &target.kind {
+                    ExprKind::Index { base, index } => {
+                        self.push_temp_frame();
+                        self.emit_index_assign(
+                            target.span,
+                            base,
+                            &[index.as_ref()],
+                            false,
+                            value,
+                        );
+                        self.pop_and_flush_temp_frame(None);
+                    }
+                    ExprKind::IndexMulti { base, indices } => {
+                        self.push_temp_frame();
+                        let idx_refs: Vec<&Expr> = indices.iter().collect();
+                        self.emit_index_assign(target.span, base, &idx_refs, true, value);
+                        self.pop_and_flush_temp_frame(None);
+                    }
+                    _ => {
+                        self.push_temp_frame();
+                        let target_ty = self.expr_type(target);
+                        let val_c = self.emit_expr(value);
+                        let new_val = self.take_or_retain(&val_c, &target_ty);
+                        let lhs = self.emit_lvalue(target);
+                        let new_tmp = self.fresh_tmp();
+                        let c_ty = self.cg.c_type(&target_ty);
+                        self.emit_line(&format!("{} {} = {};", c_ty, new_tmp, new_val));
+                        if let Some(ds) = self.cg.drop_stmt(&target_ty, &lhs) {
+                            self.emit_line(&ds);
+                        }
+                        self.emit_line(&format!("{} = {};", lhs, new_tmp));
+                        self.pop_and_flush_temp_frame(None);
+                    }
                 }
-                self.emit_line(&format!("{} = {};", lhs, new_tmp));
-                self.pop_and_flush_temp_frame(None);
             }
             Stmt::Return { value, .. } => {
                 self.push_temp_frame();
@@ -7405,7 +8806,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             .cg
                             .checked
                             .generic_calls
-                            .get(&(expr.span.start, expr.span.end))
+                            .get(&(expr.span.file_id, expr.span.start, expr.span.end))
                         {
                             let sub: Vec<Type> = gargs.iter().map(|a| self.subst_type(a)).collect();
                             Type::GenericStruct(name.clone(), sub)
@@ -7498,7 +8899,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 format!("({}).mn_f_{}", base_c, sanitize_ident(name))
             }
+            ExprKind::FStr(parts) => {
+                let mut acc = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_str_lit(\"\", 0);", acc));
+                self.register_temp(acc.clone(), Type::Str);
+                for part in parts {
+                    let piece_c = match part {
+                        FStrPart::Literal(lit) => {
+                            if lit.is_empty() {
+                                continue;
+                            }
+                            c_str_lit(lit)
+                        }
+                        FStrPart::Expr(e) => self.emit_fstr_expr_to_str(e),
+                    };
+                    let next = self.fresh_tmp();
+                    self.emit_line(&format!(
+                        "MnStr {} = mn_str_concat({}, {});",
+                        next, acc, piece_c
+                    ));
+                    self.register_temp(next.clone(), Type::Str);
+                    acc = next;
+                }
+                acc
+            }
             ExprKind::Index { base, index } => {
+                if let Some((tname, mname)) = self
+                    .cg
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), mname.clone())).cloned() {
+                        return self.emit_custom_index_call(
+                            expr,
+                            base,
+                            &[index.as_ref()],
+                            &tname,
+                            &mname,
+                            &sig,
+                        );
+                    }
+                }
                 let bty = self.expr_type(base);
                 let b_c = self.emit_expr(base);
                 let i_c = self.emit_expr(index);
@@ -7528,6 +8971,96 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.register_temp(tmp.clone(), opt_ty);
                         tmp
                     }
+                    Type::Str => {
+                        let tmp = self.fresh_tmp();
+                        self.emit_line(&format!("MnOpt_MnStr {} = mn_str_char_at({}, {});", tmp, b_c, i_c));
+                        self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Str)));
+                        tmp
+                    }
+                    _ => "0".to_string(),
+                }
+            }
+            ExprKind::IndexMulti { base, indices } => {
+                if let Some((tname, mname)) = self
+                    .cg
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), mname.clone())).cloned() {
+                        let idx_refs: Vec<&Expr> = indices.iter().collect();
+                        return self.emit_custom_index_call(
+                            expr,
+                            base,
+                            &idx_refs,
+                            &tname,
+                            &mname,
+                            &sig,
+                        );
+                    }
+                }
+                "0".to_string()
+            }
+            ExprKind::Slice { base, start, end } => {
+                if let Some((tname, mname)) = self
+                    .cg
+                    .checked
+                    .method_targets
+                    .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                    .cloned()
+                {
+                    if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), mname.clone())).cloned() {
+                        return self.emit_custom_slice_call(
+                            expr,
+                            base,
+                            start.as_deref(),
+                            end.as_deref(),
+                            &tname,
+                            &mname,
+                            &sig,
+                        );
+                    }
+                }
+                let bty = self.expr_type(base);
+                let b_c = self.emit_expr(base);
+                let b_tmp = self.fresh_tmp();
+                let b_ct = self.cg.c_type(&bty);
+                self.emit_line(&format!("{} {} = {};", b_ct, b_tmp, b_c));
+                let s_c = match start {
+                    Some(se) => self.emit_expr(se),
+                    None => "0LL".to_string(),
+                };
+                match bty {
+                    Type::Str => {
+                        let e_c = match end {
+                            Some(ee) => self.emit_expr(ee),
+                            None => format!("{}.len", b_tmp),
+                        };
+                        let tmp = self.fresh_tmp();
+                        self.emit_line(&format!(
+                            "MnStr {} = mn_str_slice({}, {}, {});",
+                            tmp, b_tmp, s_c, e_c
+                        ));
+                        self.register_temp(tmp.clone(), Type::Str);
+                        tmp
+                    }
+                    Type::List(inner) => {
+                        let e_c = match end {
+                            Some(ee) => self.emit_expr(ee),
+                            None => format!("{}.len", b_tmp),
+                        };
+                        let inner_id = self.cg.c_type_id(&inner);
+                        let list_ty = Type::List(inner);
+                        let list_ct = self.cg.c_type(&list_ty);
+                        let tmp = self.fresh_tmp();
+                        self.emit_line(&format!(
+                            "{} {} = mn_list_{}_slice({}, {}, {});",
+                            list_ct, tmp, inner_id, b_tmp, s_c, e_c
+                        ));
+                        self.register_temp(tmp.clone(), list_ty);
+                        tmp
+                    }
                     _ => "0".to_string(),
                 }
             }
@@ -7537,13 +9070,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 args,
             } => self.emit_call(expr, callee, type_args, args),
             ExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Neg {
+                    if let Some((tname, mname)) = self
+                        .cg
+                        .checked
+                        .method_targets
+                        .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                        .cloned()
+                    {
+                        if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), mname.clone())).cloned() {
+                            let call_c = self.emit_method_call(expr, inner, &tname, &mname, &[], &[], &sig);
+                            let ret_ty = self.expr_type(expr);
+                            let err_ty = sig.err.as_ref().map(|e| self.subst_type(e));
+                            return self.wrap_call_result(call_c, &ret_ty, err_ty.as_ref());
+                        }
+                    }
+                }
                 let inner_c = self.emit_expr(inner);
                 match op {
                     UnaryOp::Neg => format!("(-({}))", inner_c),
                     UnaryOp::Not => format!("(!({}))", inner_c),
                 }
             }
-            ExprKind::Binary { op, left, right } => self.emit_binary(*op, left, right),
+            ExprKind::Binary { op, left, right } => self.emit_binary(expr, *op, left, right),
             ExprKind::Try(inner) => self.emit_try(expr, inner),
             ExprKind::Catch {
                 expr: inner,
@@ -7979,7 +9528,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .cg
             .checked
             .closure_captures
-            .get(&(expr.span.start, expr.span.end))
+            .get(&(expr.span.file_id, expr.span.start, expr.span.end))
             .cloned()
             .unwrap_or_default();
         let mut captures: Vec<(String, String, Type)> = Vec::new();
@@ -8555,11 +10104,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 res
             }
             Type::Task(_) => "false".to_string(),
-            Type::DbConn => {
+            Type::DbConn | Type::TcpConn | Type::TcpListener => {
                 let ta = self.fresh_tmp();
                 let tb = self.fresh_tmp();
-                self.emit_line(&format!("MnDbConn {} = {};", ta, a));
-                self.emit_line(&format!("MnDbConn {} = {};", tb, b));
+                let ct = self.cg.c_type(&canon);
+                self.emit_line(&format!("{} {} = {};", ct, ta, a));
+                self.emit_line(&format!("{} {} = {};", ct, tb, b));
                 format!("({}.core == {}.core)", ta, tb)
             }
             Type::Fn { .. } => {
@@ -8623,7 +10173,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         res
     }
 
-    fn emit_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> String {
+    fn emit_binary(&mut self, expr: &Expr, op: BinOp, left: &Expr, right: &Expr) -> String {
+        if let Some((tname, mname)) = self
+            .cg
+            .checked
+            .method_targets
+            .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            .cloned()
+        {
+            if let Some(sig) = self
+                .cg
+                .checked
+                .methods
+                .get(&(tname.clone(), mname.clone()))
+                .cloned()
+            {
+                let call_c = self.emit_method_call(
+                    expr,
+                    left,
+                    &tname,
+                    &mname,
+                    &[],
+                    std::slice::from_ref(right),
+                    &sig,
+                );
+                let ret_ty = self.expr_type(expr);
+                let err_ty = sig.err.as_ref().map(|e| self.subst_type(e));
+                return self.wrap_call_result(call_c, &ret_ty, err_ty.as_ref());
+            }
+        }
         match op {
             BinOp::And => {
                 let res = self.fresh_tmp();
@@ -8698,12 +10276,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 .cg
                 .checked
                 .method_targets
-                .get(&(inner.span.start, inner.span.end))
+                .get(&(inner.span.file_id, inner.span.start, inner.span.end))
                 .or_else(|| {
                     self.cg
                         .checked
                         .method_targets
-                        .get(&(callee.span.start, callee.span.end))
+                        .get(&(callee.span.file_id, callee.span.start, callee.span.end))
                 })
                 .cloned()
             {
@@ -9147,12 +10725,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .cg
                     .checked
                     .method_targets
-                    .get(&(call_expr.span.start, call_expr.span.end))
+                    .get(&(call_expr.span.file_id, call_expr.span.start, call_expr.span.end))
                     .or_else(|| {
                         self.cg
                             .checked
                             .method_targets
-                            .get(&(callee.span.start, callee.span.end))
+                            .get(&(callee.span.file_id, callee.span.start, callee.span.end))
                     })
                     .cloned()
                 {
@@ -9188,8 +10766,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 let a = self.emit_expr(&args[0]);
                                 return format!("mn_io_eprintln(_ctx, {})", a);
                             }
+                            ("Io", "flush") if args.is_empty() => {
+                                return "mn_io_flush(_ctx)".to_string();
+                            }
+                            ("Io", "read_line") if args.is_empty() => {
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnOpt_MnStr {} = mn_io_read_line(_ctx);", tmp));
+                                self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Str)));
+                                return tmp;
+                            }
                             ("Clock", "now_ms") if args.is_empty() => {
                                 return "mn_clock_now_ms(_ctx)".to_string();
+                            }
+                            ("Clock", "format_utc") if args.len() == 1 => {
+                                let ms = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_clock_format_utc(_ctx, {});", tmp, ms));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Clock", "format_local") if args.len() == 1 => {
+                                let ms = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_clock_format_local(_ctx, {});", tmp, ms));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Clock", "sleep_ms") if args.len() == 1 => {
+                                let ms = self.emit_expr(&args[0]);
+                                return format!("mn_clock_sleep_ms(_ctx, {})", ms);
                             }
                             ("Env", "get") if args.len() == 1 => {
                                 let k = self.emit_expr(&args[0]);
@@ -9264,6 +10869,162 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.register_temp(
                                     tmp.clone(),
                                     Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Net", "tcp_connect") if args.len() == 2 => {
+                                let host = self.emit_expr(&args[0]);
+                                let port = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnTcpConn_MnStr {} = mn_net_tcp_connect(_ctx, {}, (int64_t)({}));",
+                                    tmp, host, port
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::TcpConn), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Net", "tcp_listen") if args.len() == 1 => {
+                                let port = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnTcpListener_MnStr {} = mn_net_tcp_listen(_ctx, (int64_t)({}));",
+                                    tmp, port
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::TcpListener), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Regex", "is_match") if args.len() == 2 => {
+                                let pat = self.emit_expr(&args[0]);
+                                let txt = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_bool_MnStr {} = mn_regex_is_match({}, {});",
+                                    tmp, pat, txt
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Bool), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Regex", "find") if args.len() == 2 => {
+                                let pat = self.emit_expr(&args[0]);
+                                let txt = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnOpt_MnStr_MnStr {} = mn_regex_find({}, {});",
+                                    tmp, pat, txt
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(
+                                        Box::new(Type::Option(Box::new(Type::Str))),
+                                        Box::new(Type::Str),
+                                    ),
+                                );
+                                return tmp;
+                            }
+                            ("Regex", "find_all") if args.len() == 2 => {
+                                let pat = self.emit_expr(&args[0]);
+                                let txt = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnList_MnStr_MnStr {} = mn_regex_find_all({}, {});",
+                                    tmp, pat, txt
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(
+                                        Box::new(Type::List(Box::new(Type::Str))),
+                                        Box::new(Type::Str),
+                                    ),
+                                );
+                                return tmp;
+                            }
+                            ("Regex", "replace") if args.len() == 3 => {
+                                let pat = self.emit_expr(&args[0]);
+                                let txt = self.emit_expr(&args[1]);
+                                let rep = self.emit_expr(&args[2]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnStr_MnStr {} = mn_regex_replace({}, {}, {});",
+                                    tmp, pat, txt, rep
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Csv", "parse") if args.len() == 1 => {
+                                let raw = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnList_MnList_MnStr {} = mn_csv_parse({});",
+                                    tmp, raw
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::List(Box::new(Type::List(Box::new(Type::Str)))),
+                                );
+                                return tmp;
+                            }
+                            ("Csv", "encode") if args.len() == 1 => {
+                                let rows = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_csv_encode({});", tmp, rows));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Zlib", "compress") if args.len() == 1 => {
+                                let data = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnList_uint8_t_MnStr {} = mn_zlib_compress({});",
+                                    tmp, data
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(
+                                        Box::new(Type::List(Box::new(Type::Byte))),
+                                        Box::new(Type::Str),
+                                    ),
+                                );
+                                return tmp;
+                            }
+                            ("Zlib", "decompress") if args.len() == 1 => {
+                                let data = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnStr_MnStr {} = mn_zlib_decompress({});",
+                                    tmp, data
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Process", "run") if args.len() == 2 => {
+                                let cmd = self.emit_expr(&args[0]);
+                                let pargs = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_MnS_ProcessOut_MnStr {} = mn_process_run(_ctx, {}, {});",
+                                    tmp, cmd, pargs
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(
+                                        Box::new(Type::Struct("ProcessOut".into())),
+                                        Box::new(Type::Str),
+                                    ),
                                 );
                                 return tmp;
                             }
@@ -9500,6 +11261,45 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.register_temp(tmp.clone(), Type::Str);
                                 return tmp;
                             }
+                            ("Float", "parse") if args.len() == 1 => {
+                                let a = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnRes_double_MnStr {} = mn_float_parse({});",
+                                    tmp, a
+                                ));
+                                self.register_temp(
+                                    tmp.clone(),
+                                    Type::Result(Box::new(Type::Float), Box::new(Type::Str)),
+                                );
+                                return tmp;
+                            }
+                            ("Float", "sqrt" | "abs" | "floor" | "ceil" | "round" | "exp" | "log"
+                            | "sin" | "cos" | "tan")
+                                if args.len() == 1 =>
+                            {
+                                let a = self.emit_expr(&args[0]);
+                                let cfn = if method == "abs" { "fabs" } else { method.as_str() };
+                                return format!("{}((double)({}))", cfn, a);
+                            }
+                            ("Float", "pow" | "min" | "max") if args.len() == 2 => {
+                                let a = self.emit_expr(&args[0]);
+                                let b = self.emit_expr(&args[1]);
+                                let cfn = match method.as_str() {
+                                    "min" => "fmin",
+                                    "max" => "fmax",
+                                    _ => "pow",
+                                };
+                                return format!("{}((double)({}), (double)({}))", cfn, a, b);
+                            }
+                            ("Float", "is_nan") if args.len() == 1 => {
+                                let a = self.emit_expr(&args[0]);
+                                return format!("(isnan((double)({})) != 0)", a);
+                            }
+                            ("Float", "is_inf") if args.len() == 1 => {
+                                let a = self.emit_expr(&args[0]);
+                                return format!("(isinf((double)({})) != 0)", a);
+                            }
                             ("Bool", "to_str") if args.len() == 1 => {
                                 let a = self.emit_expr(&args[0]);
                                 return format!("mn_bool_to_str({})", a);
@@ -9568,6 +11368,80 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.register_temp(tmp.clone(), Type::Str);
                                 return tmp;
                             }
+                            ("Str", "from_byte") if args.len() == 1 => {
+                                let b = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_str_from_byte({});", tmp, b));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Str", "char_at") if args.len() == 2 => {
+                                let s = self.emit_expr(&args[0]);
+                                let i = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnOpt_MnStr {} = mn_str_char_at({}, {});",
+                                    tmp, s, i
+                                ));
+                                self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Str)));
+                                return tmp;
+                            }
+                            ("Str", "chars") if args.len() == 1 => {
+                                let s = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_MnStr {} = mn_str_chars({});", tmp, s));
+                                self.register_temp(tmp.clone(), Type::List(Box::new(Type::Str)));
+                                return tmp;
+                            }
+                            ("Str", "bytes") if args.len() == 1 => {
+                                let s = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnList_uint8_t {} = mn_str_bytes({});", tmp, s));
+                                self.register_temp(tmp.clone(), Type::List(Box::new(Type::Byte)));
+                                return tmp;
+                            }
+                            ("Str", "slice") if args.len() == 3 => {
+                                let s = self.emit_expr(&args[0]);
+                                let a = self.emit_expr(&args[1]);
+                                let b = self.emit_expr(&args[2]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnStr {} = mn_str_slice({}, {}, {});",
+                                    tmp, s, a, b
+                                ));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Str", "to_lower") if args.len() == 1 => {
+                                let s = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_str_to_lower({});", tmp, s));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Str", "to_upper") if args.len() == 1 => {
+                                let s = self.emit_expr(&args[0]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!("MnStr {} = mn_str_to_upper({});", tmp, s));
+                                self.register_temp(tmp.clone(), Type::Str);
+                                return tmp;
+                            }
+                            ("Str", "ends_with") if args.len() == 2 => {
+                                let s = self.emit_expr(&args[0]);
+                                let suf = self.emit_expr(&args[1]);
+                                return format!("mn_str_ends_with({}, {})", s, suf);
+                            }
+                            ("Str", "index_of") if args.len() == 2 => {
+                                let s = self.emit_expr(&args[0]);
+                                let sub = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                self.emit_line(&format!(
+                                    "MnOpt_int64_t {} = mn_str_index_of({}, {});",
+                                    tmp, s, sub
+                                ));
+                                self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Int)));
+                                return tmp;
+                            }
                             ("List", "new") if args.is_empty() => {
                                 let ty = self.expr_type(call_expr);
                                 if let Type::List(inner) = &ty {
@@ -9582,6 +11456,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.register_temp(tmp.clone(), ty);
                                     return tmp;
                                 }
+                            }
+                            ("List", "filled") if args.len() == 2 => {
+                                let ty = self.expr_type(call_expr);
+                                let inner = match &ty {
+                                    Type::List(inner) => (**inner).clone(),
+                                    _ => self
+                                        .generic_call_args(call_expr)
+                                        .into_iter()
+                                        .next()
+                                        .unwrap_or_else(|| self.expr_type(&args[1])),
+                                };
+                                let list_ty = Type::List(Box::new(inner.clone()));
+                                let n = self.emit_expr(&args[0]);
+                                let v = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                let ct = self.cg.c_type(&list_ty);
+                                self.emit_line(&format!(
+                                    "{} {} = mn_list_{}_filled({}, {});",
+                                    ct,
+                                    tmp,
+                                    self.cg.c_type_id(&inner),
+                                    n,
+                                    v
+                                ));
+                                self.register_temp(tmp.clone(), list_ty);
+                                return tmp;
                             }
                             ("Map", "new") if args.is_empty() => {
                                 let ty = self.expr_type(call_expr);
@@ -9775,6 +11675,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.register_temp(tmp.clone(), Type::Str);
                             return tmp;
                         }
+                        "char_at" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let i = self.emit_expr(&args[0]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnOpt_MnStr {} = mn_str_char_at({}, {});",
+                                tmp, s, i
+                            ));
+                            self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Str)));
+                            return tmp;
+                        }
+                        "chars" if args.is_empty() => {
+                            let s = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!("MnList_MnStr {} = mn_str_chars({});", tmp, s));
+                            self.register_temp(tmp.clone(), Type::List(Box::new(Type::Str)));
+                            return tmp;
+                        }
+                        "bytes" if args.is_empty() => {
+                            let s = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!("MnList_uint8_t {} = mn_str_bytes({});", tmp, s));
+                            self.register_temp(tmp.clone(), Type::List(Box::new(Type::Byte)));
+                            return tmp;
+                        }
+                        "slice" if args.len() == 2 => {
+                            let s = self.emit_expr(base);
+                            let a = self.emit_expr(&args[0]);
+                            let b = self.emit_expr(&args[1]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnStr {} = mn_str_slice({}, {}, {});",
+                                tmp, s, a, b
+                            ));
+                            self.register_temp(tmp.clone(), Type::Str);
+                            return tmp;
+                        }
+                        "to_lower" if args.is_empty() => {
+                            let s = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!("MnStr {} = mn_str_to_lower({});", tmp, s));
+                            self.register_temp(tmp.clone(), Type::Str);
+                            return tmp;
+                        }
+                        "to_upper" if args.is_empty() => {
+                            let s = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!("MnStr {} = mn_str_to_upper({});", tmp, s));
+                            self.register_temp(tmp.clone(), Type::Str);
+                            return tmp;
+                        }
+                        "ends_with" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let suf = self.emit_expr(&args[0]);
+                            return format!("mn_str_ends_with({}, {})", s, suf);
+                        }
+                        "index_of" if args.len() == 1 => {
+                            let s = self.emit_expr(base);
+                            let sub = self.emit_expr(&args[0]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnOpt_int64_t {} = mn_str_index_of({}, {});",
+                                tmp, s, sub
+                            ));
+                            self.register_temp(tmp.clone(), Type::Option(Box::new(Type::Int)));
+                            return tmp;
+                        }
                         _ => {}
                     },
                     Type::Int if method == "to_str" && args.is_empty() => {
@@ -9812,12 +11779,41 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         _ => {}
                     },
-                    Type::Float if method == "to_str" && args.is_empty() => {
-                        let v = self.emit_expr(base);
-                        let tmp = self.fresh_tmp();
-                        self.emit_line(&format!("MnStr {} = mn_float_to_str({});", tmp, v));
-                        self.register_temp(tmp.clone(), Type::Str);
-                        return tmp;
+                    Type::Float => match method.as_str() {
+                        "to_str" if args.is_empty() => {
+                            let v = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!("MnStr {} = mn_float_to_str({});", tmp, v));
+                            self.register_temp(tmp.clone(), Type::Str);
+                            return tmp;
+                        }
+                        "sqrt" | "abs" | "floor" | "ceil" | "round" | "exp" | "log" | "sin"
+                        | "cos" | "tan"
+                            if args.is_empty() =>
+                        {
+                            let v = self.emit_expr(base);
+                            let cfn = if method == "abs" { "fabs" } else { method.as_str() };
+                            return format!("{}((double)({}))", cfn, v);
+                        }
+                        "pow" | "min" | "max" if args.len() == 1 => {
+                            let a = self.emit_expr(base);
+                            let b = self.emit_expr(&args[0]);
+                            let cfn = match method.as_str() {
+                                "min" => "fmin",
+                                "max" => "fmax",
+                                _ => "pow",
+                            };
+                            return format!("{}((double)({}), (double)({}))", cfn, a, b);
+                        }
+                        "is_nan" if args.is_empty() => {
+                            let v = self.emit_expr(base);
+                            return format!("(isnan((double)({})) != 0)", v);
+                        }
+                        "is_inf" if args.is_empty() => {
+                            let v = self.emit_expr(base);
+                            return format!("(isinf((double)({})) != 0)", v);
+                        }
+                        _ => {}
                     }
                     Type::Bool if method == "to_str" && args.is_empty() => {
                         let v = self.emit_expr(base);
@@ -9847,6 +11843,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     ));
                                 }
                                 return "((uint8_t)0)".to_string();
+                            }
+                            "set" if args.len() == 2 => {
+                                let idx = self.emit_expr(&args[0]);
+                                let val = self.emit_expr(&args[1]);
+                                let tmp = self.fresh_tmp();
+                                if self.is_lvalue(base) {
+                                    let lval = self.emit_lvalue(base);
+                                    self.emit_line(&format!(
+                                        "bool {} = mn_list_{}_set(&({}), {}, {});",
+                                        tmp, inner_id, lval, idx, val
+                                    ));
+                                } else {
+                                    let bval = self.emit_expr(base);
+                                    let owned_b = self.take_or_retain(&bval, &bty);
+                                    let ltmp = self.fresh_tmp();
+                                    let lct = self.cg.c_type(&bty);
+                                    self.emit_line(&format!("{} {} = {};", lct, ltmp, owned_b));
+                                    self.register_temp(ltmp.clone(), bty.clone());
+                                    self.emit_line(&format!(
+                                        "bool {} = mn_list_{}_set(&{}, {}, {});",
+                                        tmp, inner_id, ltmp, idx, val
+                                    ));
+                                }
+                                return tmp;
                             }
                             "get" if args.len() == 1 => {
                                 let l = self.emit_expr(base);
@@ -10278,6 +12298,61 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         _ => {}
                     },
+                    Type::TcpListener => match method.as_str() {
+                        "accept" if args.is_empty() => {
+                            let l = self.emit_expr(base);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnRes_MnTcpConn_MnStr {} = mn_tcp_listener_accept(_ctx, {});",
+                                tmp, l
+                            ));
+                            self.register_temp(
+                                tmp.clone(),
+                                Type::Result(Box::new(Type::TcpConn), Box::new(Type::Str)),
+                            );
+                            return tmp;
+                        }
+                        "close" if args.is_empty() => {
+                            let l = self.emit_expr(base);
+                            return format!("mn_tcp_listener_close(_ctx, {})", l);
+                        }
+                        _ => {}
+                    },
+                    Type::TcpConn => match method.as_str() {
+                        "write_str" if args.len() == 1 => {
+                            let c = self.emit_expr(base);
+                            let d = self.emit_expr(&args[0]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnRes_uint8_t_MnStr {} = mn_tcp_conn_write_str(_ctx, {}, {});",
+                                tmp, c, d
+                            ));
+                            self.register_temp(
+                                tmp.clone(),
+                                Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
+                            );
+                            return tmp;
+                        }
+                        "read_str" if args.len() == 1 => {
+                            let c = self.emit_expr(base);
+                            let m = self.emit_expr(&args[0]);
+                            let tmp = self.fresh_tmp();
+                            self.emit_line(&format!(
+                                "MnRes_MnStr_MnStr {} = mn_tcp_conn_read_str(_ctx, {}, {});",
+                                tmp, c, m
+                            ));
+                            self.register_temp(
+                                tmp.clone(),
+                                Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+                            );
+                            return tmp;
+                        }
+                        "close" if args.is_empty() => {
+                            let c = self.emit_expr(base);
+                            return format!("mn_tcp_conn_close(_ctx, {})", c);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
 
@@ -10385,6 +12460,256 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.register_temp(tmp.clone(), enum_ty.clone());
         tmp
     }
+
+    fn emit_fstr_expr_to_str(&mut self, expr: &Expr) -> String {
+        let ty = self.expr_type(expr);
+        let val_c = self.emit_expr(expr);
+        match &ty {
+            Type::Str => val_c,
+            Type::Int => {
+                let tmp = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_int_to_str({});", tmp, val_c));
+                self.register_temp(tmp.clone(), Type::Str);
+                tmp
+            }
+            Type::Int32 => {
+                let tmp = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_int32_to_str({});", tmp, val_c));
+                self.register_temp(tmp.clone(), Type::Str);
+                tmp
+            }
+            Type::Byte => {
+                let tmp = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_byte_to_str({});", tmp, val_c));
+                self.register_temp(tmp.clone(), Type::Str);
+                tmp
+            }
+            Type::Float => {
+                let tmp = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_float_to_str({});", tmp, val_c));
+                self.register_temp(tmp.clone(), Type::Str);
+                tmp
+            }
+            Type::Bool => {
+                let tmp = self.fresh_tmp();
+                self.emit_line(&format!("MnStr {} = mn_bool_to_str({});", tmp, val_c));
+                self.register_temp(tmp.clone(), Type::Str);
+                tmp
+            }
+            _ => {
+                let raw_ty = self.raw_expr_type(expr);
+                let owner = match &raw_ty {
+                    Type::Struct(n) | Type::GenericStruct(n, _) | Type::Enum(n) | Type::GenericEnum(n, _) | Type::Distinct(n) => {
+                        Some(n.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(tname) = owner {
+                    if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), "to_str".into())).cloned() {
+                        let mut margs = Vec::new();
+                        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = &ty {
+                            margs.extend(ga.iter().cloned());
+                        }
+                        let mut call_args = Vec::new();
+                        if !sig.uses.is_empty() {
+                            call_args.push("_ctx".to_string());
+                        }
+                        call_args.push(val_c);
+                        let cname = self.cg.method_c_name(&tname, "to_str", &margs);
+                        let tmp = self.fresh_tmp();
+                        self.emit_line(&format!("MnStr {} = {}({});", tmp, cname, call_args.join(", ")));
+                        self.register_temp(tmp.clone(), Type::Str);
+                        return tmp;
+                    }
+                }
+                val_c
+            }
+        }
+    }
+
+    fn emit_custom_index_call(
+        &mut self,
+        index_expr: &Expr,
+        base: &Expr,
+        indices: &[&Expr],
+        tname: &str,
+        mname: &str,
+        sig: &FnSig,
+    ) -> String {
+        let mut margs = Vec::new();
+        let bty = self.expr_type(base);
+        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = &bty {
+            margs.extend(ga.iter().cloned());
+        }
+        let mut call_args = Vec::new();
+        if !sig.uses.is_empty() {
+            call_args.push("_ctx".to_string());
+        }
+        let bval = self.emit_expr(base);
+        call_args.push(bval);
+        let list_int = Type::List(Box::new(Type::Int));
+        let takes_list = sig.params.len() == 1 && self.subst_type(&sig.params[0].1) == list_int;
+        if takes_list {
+            if indices.len() == 1 && self.expr_type(indices[0]) == list_int {
+                call_args.push(self.emit_expr(indices[0]));
+            } else {
+                let ltmp = self.fresh_tmp();
+                self.emit_line(&format!("MnList_int64_t {} = mn_list_int64_t_new();", ltmp));
+                self.register_temp(ltmp.clone(), list_int);
+                for idx in indices {
+                    let iv = self.emit_expr(idx);
+                    self.emit_line(&format!("mn_list_int64_t_push(&{}, {});", ltmp, iv));
+                }
+                call_args.push(ltmp);
+            }
+        } else {
+            for idx in indices {
+                call_args.push(self.emit_expr(idx));
+            }
+        }
+        let cname = self.cg.method_c_name(tname, mname, &margs);
+        let call_c = format!("{}({})", cname, call_args.join(", "));
+        let ret_ty = self.expr_type(index_expr);
+        let err_ty = sig.err.as_ref().map(|e| self.subst_type(e));
+        self.wrap_call_result(call_c, &ret_ty, err_ty.as_ref())
+    }
+
+    fn emit_custom_slice_call(
+        &mut self,
+        slice_expr: &Expr,
+        base: &Expr,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+        tname: &str,
+        mname: &str,
+        sig: &FnSig,
+    ) -> String {
+        let mut margs = Vec::new();
+        let bty = self.expr_type(base);
+        if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = &bty {
+            margs.extend(ga.iter().cloned());
+        }
+        let mut call_args = Vec::new();
+        if !sig.uses.is_empty() {
+            call_args.push("_ctx".to_string());
+        }
+        call_args.push(self.emit_expr(base));
+        for opt_e in [start, end] {
+            let otmp = self.fresh_tmp();
+            self.emit_line(&format!("MnOpt_int64_t {} = {{0}};", otmp));
+            if let Some(e) = opt_e {
+                let ev = self.emit_expr(e);
+                self.emit_line(&format!("{}.is_some = true;", otmp));
+                self.emit_line(&format!("{}.val = {};", otmp, ev));
+            }
+            call_args.push(otmp);
+        }
+        let cname = self.cg.method_c_name(tname, mname, &margs);
+        let call_c = format!("{}({})", cname, call_args.join(", "));
+        let ret_ty = self.expr_type(slice_expr);
+        let err_ty = sig.err.as_ref().map(|e| self.subst_type(e));
+        self.wrap_call_result(call_c, &ret_ty, err_ty.as_ref())
+    }
+
+    fn emit_index_assign(
+        &mut self,
+        target_span: Span,
+        base: &Expr,
+        indices: &[&Expr],
+        is_multi: bool,
+        value: &Expr,
+    ) {
+        if let Some((tname, mname)) = self
+            .cg
+            .checked
+            .method_targets
+            .get(&(target_span.file_id, target_span.start, target_span.end))
+            .cloned()
+        {
+            if let Some(sig) = self.cg.checked.methods.get(&(tname.clone(), mname.clone())).cloned() {
+                let bty = self.expr_type(base);
+                let mut margs = Vec::new();
+                if let Type::GenericStruct(_, ga) | Type::GenericEnum(_, ga) = &bty {
+                    margs.extend(ga.iter().cloned());
+                }
+                let mut call_args = Vec::new();
+                if !sig.uses.is_empty() {
+                    call_args.push("_ctx".to_string());
+                }
+                if self.is_lvalue(base) {
+                    let lval = self.emit_lvalue(base);
+                    call_args.push(format!("&({})", lval));
+                } else {
+                    let bval = self.emit_expr(base);
+                    let owned_b = self.take_or_retain(&bval, &bty);
+                    let btmp = self.fresh_tmp();
+                    let bct = self.cg.c_type(&bty);
+                    self.emit_line(&format!("{} {} = {};", bct, btmp, owned_b));
+                    self.register_temp(btmp.clone(), bty);
+                    call_args.push(format!("&{}", btmp));
+                }
+                let list_int = Type::List(Box::new(Type::Int));
+                let takes_list =
+                    sig.params.len() == 2 && self.subst_type(&sig.params[0].1) == list_int;
+                if takes_list {
+                    if indices.len() == 1 && self.expr_type(indices[0]) == list_int {
+                        call_args.push(self.emit_expr(indices[0]));
+                    } else {
+                        let ltmp = self.fresh_tmp();
+                        self.emit_line(&format!("MnList_int64_t {} = mn_list_int64_t_new();", ltmp));
+                        self.register_temp(ltmp.clone(), list_int);
+                        for idx in indices {
+                            let iv = self.emit_expr(idx);
+                            self.emit_line(&format!("mn_list_int64_t_push(&{}, {});", ltmp, iv));
+                        }
+                        call_args.push(ltmp);
+                    }
+                } else {
+                    for idx in indices {
+                        call_args.push(self.emit_expr(idx));
+                    }
+                }
+                call_args.push(self.emit_expr(value));
+                let cname = self.cg.method_c_name(&tname, &mname, &margs);
+                let call_c = format!("{}({})", cname, call_args.join(", "));
+                let ret_ty = self.cg.canonical_type(&self.subst_type(&sig.ret));
+                let err_ty = sig.err.as_ref().map(|e| self.subst_type(e));
+                let out = self.wrap_call_result(call_c, &ret_ty, err_ty.as_ref());
+                self.emit_line(&format!("(void)({});", out));
+                return;
+            }
+        }
+
+        if !is_multi && indices.len() == 1 {
+            let bty = self.expr_type(base);
+            let idx_c = self.emit_expr(indices[0]);
+            let val_c = self.emit_expr(value);
+            match bty {
+                Type::List(inner) => {
+                    let inner_id = self.cg.c_type_id(&inner);
+                    if self.is_lvalue(base) {
+                        let lval = self.emit_lvalue(base);
+                        self.emit_line(&format!(
+                            "(void)mn_list_{}_set(&({}), {}, {});",
+                            inner_id, lval, idx_c, val_c
+                        ));
+                    }
+                }
+                Type::Map(k, v) => {
+                    let kid = self.cg.c_type_id(&k);
+                    let vid = self.cg.c_type_id(&v);
+                    if self.is_lvalue(base) {
+                        let lval = self.emit_lvalue(base);
+                        self.emit_line(&format!(
+                            "mn_map_{}_{}_set(&({}), {}, {});",
+                            kid, vid, lval, idx_c, val_c
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn collect_free_idents(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -10410,6 +12735,28 @@ fn collect_free_idents(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<St
         ExprKind::Index { base, index } => {
             collect_free_idents(base, seen, out);
             collect_free_idents(index, seen, out);
+        }
+        ExprKind::IndexMulti { base, indices } => {
+            collect_free_idents(base, seen, out);
+            for idx in indices {
+                collect_free_idents(idx, seen, out);
+            }
+        }
+        ExprKind::Slice { base, start, end } => {
+            collect_free_idents(base, seen, out);
+            if let Some(s) = start {
+                collect_free_idents(s, seen, out);
+            }
+            if let Some(e) = end {
+                collect_free_idents(e, seen, out);
+            }
+        }
+        ExprKind::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr(e) = p {
+                    collect_free_idents(e, seen, out);
+                }
+            }
         }
         ExprKind::Call { callee, args, .. } => {
             collect_free_idents(callee, seen, out);
@@ -10483,7 +12830,7 @@ fn expr_uses_ctx(expr: &Expr, checked: &CheckedProgram) -> bool {
                     if let ExprKind::Ident(obj) = &base.kind {
                         if matches!(
                             obj.as_str(),
-                            "Io" | "Clock" | "Env" | "Rand" | "Fs" | "Net" | "Db"
+                            "Io" | "Clock" | "Env" | "Rand" | "Fs" | "Net" | "Db" | "Process"
                         ) {
                             return true;
                         }
@@ -10491,13 +12838,13 @@ fn expr_uses_ctx(expr: &Expr, checked: &CheckedProgram) -> bool {
                             return true;
                         }
                     }
-                    if matches!(name.as_str(), "exec" | "query" | "close") {
+                    if matches!(name.as_str(), "exec" | "query" | "close" | "accept" | "write_str" | "read_str") {
                         return true;
                     }
                     if let Some((tname, mname)) = checked
                         .method_targets
-                        .get(&(expr.span.start, expr.span.end))
-                        .or_else(|| checked.method_targets.get(&(callee.span.start, callee.span.end)))
+                        .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+                        .or_else(|| checked.method_targets.get(&(callee.span.file_id, callee.span.start, callee.span.end)))
                     {
                         if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
                             if !sig.uses.is_empty() {
@@ -10521,10 +12868,74 @@ fn expr_uses_ctx(expr: &Expr, checked: &CheckedProgram) -> bool {
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_ctx(e, checked)),
         ExprKind::Field { base, .. } => expr_uses_ctx(base, checked),
         ExprKind::Index { base, index } => {
+            if let Some((tname, mname)) = checked
+                .method_targets
+                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            {
+                if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                    if !sig.uses.is_empty() {
+                        return true;
+                    }
+                }
+            }
             expr_uses_ctx(base, checked) || expr_uses_ctx(index, checked)
         }
-        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) => expr_uses_ctx(inner, checked),
+        ExprKind::IndexMulti { base, indices } => {
+            if let Some((tname, mname)) = checked
+                .method_targets
+                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            {
+                if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                    if !sig.uses.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            expr_uses_ctx(base, checked) || indices.iter().any(|i| expr_uses_ctx(i, checked))
+        }
+        ExprKind::Slice { base, start, end } => {
+            if let Some((tname, mname)) = checked
+                .method_targets
+                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            {
+                if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                    if !sig.uses.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            expr_uses_ctx(base, checked)
+                || start.as_ref().is_some_and(|s| expr_uses_ctx(s, checked))
+                || end.as_ref().is_some_and(|e| expr_uses_ctx(e, checked))
+        }
+        ExprKind::FStr(parts) => parts.iter().any(|p| match p {
+            FStrPart::Expr(e) => expr_uses_ctx(e, checked),
+            FStrPart::Literal(_) => false,
+        }),
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) => {
+            if let Some((tname, mname)) = checked
+                .method_targets
+                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            {
+                if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                    if !sig.uses.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            expr_uses_ctx(inner, checked)
+        }
         ExprKind::Binary { left, right, .. } => {
+            if let Some((tname, mname)) = checked
+                .method_targets
+                .get(&(expr.span.file_id, expr.span.start, expr.span.end))
+            {
+                if let Some(sig) = checked.methods.get(&(tname.clone(), mname.clone())) {
+                    if !sig.uses.is_empty() {
+                        return true;
+                    }
+                }
+            }
             expr_uses_ctx(left, checked) || expr_uses_ctx(right, checked)
         }
         ExprKind::NullCoalesce { expr: a, fallback: b } => {
@@ -10737,6 +13148,7 @@ mod tests {
             needs_sqlite: false,
             needs_tls: false,
             needs_pthread: false,
+            needs_zlib: false,
         }
     }
 
@@ -10776,6 +13188,10 @@ mod tests {
         for lib in libs {
             cmd.arg(lib);
         }
+        if c_src.contains("#include <zlib.h>") {
+            cmd.arg("-lz");
+        }
+        cmd.arg("-lm");
         let compile = cmd.output().expect("invoke gcc");
 
         if !compile.status.success() {
@@ -10943,14 +13359,14 @@ mod tests {
                 uses: ["Io".to_string()].into_iter().collect(),
             },
         );
-        checked.node_types.insert((3, 4), Type::Str);
-        checked.node_types.insert((5, 6), Type::Str);
-        checked.node_types.insert((7, 8), Type::Str);
-        checked.node_types.insert((11, 12), Type::Str);
-        checked.node_types.insert((13, 14), Type::Str);
-        checked.node_types.insert((19, 20), Type::Str);
-        checked.node_types.insert((21, 22), Type::Str);
-        checked.node_types.insert((23, 24), Type::Str);
+        checked.node_types.insert((0, 3, 4), Type::Str);
+        checked.node_types.insert((0, 5, 6), Type::Str);
+        checked.node_types.insert((0, 7, 8), Type::Str);
+        checked.node_types.insert((0, 11, 12), Type::Str);
+        checked.node_types.insert((0, 13, 14), Type::Str);
+        checked.node_types.insert((0, 19, 20), Type::Str);
+        checked.node_types.insert((0, 21, 22), Type::Str);
+        checked.node_types.insert((0, 23, 24), Type::Str);
 
         let c = generate_c(&checked, false);
         let (code, stdout, _) = compile_and_run_c(&c, "str_ops");
@@ -11203,23 +13619,23 @@ mod tests {
         );
         checked
             .node_types
-            .insert((17, 18), Type::Distinct("Port".into()));
+            .insert((0, 17, 18), Type::Distinct("Port".into()));
         checked
             .node_types
-            .insert((19, 20), Type::Distinct("Port".into()));
+            .insert((0, 19, 20), Type::Distinct("Port".into()));
         checked
             .node_types
-            .insert((23, 24), Type::Distinct("Port".into()));
-        checked.node_types.insert((25, 26), Type::Int);
+            .insert((0, 23, 24), Type::Distinct("Port".into()));
+        checked.node_types.insert((0, 25, 26), Type::Int);
         checked.node_types.insert(
-            (37, 38),
+            (0, 37, 38),
             Type::Result(
                 Box::new(Type::Distinct("Port".into())),
                 Box::new(Type::Str),
             ),
         );
         checked.node_types.insert(
-            (73, 74),
+            (0, 73, 74),
             Type::Result(
                 Box::new(Type::Distinct("UserId".into())),
                 Box::new(Type::Str),
@@ -11403,14 +13819,14 @@ mod tests {
             items: vec![Item::Test(test_decl)],
         });
         let list_int = Type::List(Box::new(Type::Int));
-        checked.node_types.insert((5, 6), list_int.clone());
-        checked.node_types.insert((7, 8), list_int.clone());
-        checked.node_types.insert((9, 10), list_int.clone());
-        checked.node_types.insert((11, 12), list_int.clone());
+        checked.node_types.insert((0, 5, 6), list_int.clone());
+        checked.node_types.insert((0, 7, 8), list_int.clone());
+        checked.node_types.insert((0, 9, 10), list_int.clone());
+        checked.node_types.insert((0, 11, 12), list_int.clone());
         checked
             .node_types
-            .insert((51, 52), Type::Option(Box::new(Type::Int)));
-        checked.node_types.insert((55, 56), Type::Int);
+            .insert((0, 51, 52), Type::Option(Box::new(Type::Int)));
+        checked.node_types.insert((0, 55, 56), Type::Int);
 
         let c = generate_c(&checked, true);
         let (code, stdout, _) = compile_and_run_c(&c, "list_val");
@@ -11638,8 +14054,8 @@ mod tests {
         });
         checked
             .node_types
-            .insert((35, 36), Type::Option(Box::new(Type::Str)));
-        checked.node_types.insert((39, 40), Type::Str);
+            .insert((0, 35, 36), Type::Option(Box::new(Type::Str)));
+        checked.node_types.insert((0, 39, 40), Type::Str);
 
         let c = generate_c(&checked, true);
         let (code, stdout, _) = compile_and_run_c(&c, "caps");
@@ -12054,13 +14470,13 @@ mod tests {
                 uses: BTreeSet::new(),
             },
         );
-        checked.node_types.insert((75, 76), Type::Int);
-        checked.node_types.insert((77, 78), Type::Int);
-        checked.node_types.insert((109, 110), Type::Int);
-        checked.node_types.insert((113, 114), Type::Int);
-        checked.node_types.insert((115, 116), Type::Int);
-        checked.node_types.insert((127, 128), Type::Int);
-        checked.node_types.insert((129, 130), Type::Int);
+        checked.node_types.insert((0, 75, 76), Type::Int);
+        checked.node_types.insert((0, 77, 78), Type::Int);
+        checked.node_types.insert((0, 109, 110), Type::Int);
+        checked.node_types.insert((0, 113, 114), Type::Int);
+        checked.node_types.insert((0, 115, 116), Type::Int);
+        checked.node_types.insert((0, 127, 128), Type::Int);
+        checked.node_types.insert((0, 129, 130), Type::Int);
 
         let c = generate_c(&checked, true);
         let (code, stdout, _) = compile_and_run_c(&c, "try_catch");
@@ -12256,13 +14672,13 @@ mod tests {
                 ],
             },
         );
-        checked.node_types.insert((37, 38), list_node);
+        checked.node_types.insert((0, 37, 38), list_node);
         checked
             .node_types
-            .insert((39, 40), Type::Struct("Node".into()));
+            .insert((0, 39, 40), Type::Struct("Node".into()));
         checked
             .node_types
-            .insert((41, 42), Type::Struct("Node".into()));
+            .insert((0, 41, 42), Type::Struct("Node".into()));
 
         let c = generate_c(&checked, true);
         let (code, stdout, _) = compile_and_run_c(&c, "rec_fail");
@@ -12656,18 +15072,18 @@ mod tests {
         );
         checked
             .node_types
-            .insert((69, 70), Type::Enum("Status".into()));
+            .insert((0, 69, 70), Type::Enum("Status".into()));
         checked
             .node_types
-            .insert((71, 72), Type::Enum("Status".into()));
-        checked.node_types.insert((89, 90), Type::Int);
-        checked.node_types.insert((91, 92), Type::Int);
+            .insert((0, 71, 72), Type::Enum("Status".into()));
+        checked.node_types.insert((0, 89, 90), Type::Int);
+        checked.node_types.insert((0, 91, 92), Type::Int);
         checked
             .node_types
-            .insert((105, 106), Type::List(Box::new(Type::Int)));
+            .insert((0, 105, 106), Type::List(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((107, 108), Type::List(Box::new(Type::Int)));
+            .insert((0, 107, 108), Type::List(Box::new(Type::Int)));
 
         let c = generate_c(&checked, true);
         let (code, stdout, _) = compile_and_run_c(&c, "enum_with");
@@ -12906,13 +15322,13 @@ mod tests {
         let mut checked = empty_checked(Program {
             items: vec![Item::Test(test_decl)],
         });
-        checked.node_types.insert((5, 6), Type::Str);
-        checked.node_types.insert((19, 20), Type::Str);
-        checked.node_types.insert((21, 22), Type::Str);
-        checked.node_types.insert((23, 24), Type::Str);
-        checked.node_types.insert((29, 30), Type::Str);
-        checked.node_types.insert((31, 32), Type::Str);
-        checked.node_types.insert((39, 40), Type::Str);
+        checked.node_types.insert((0, 5, 6), Type::Str);
+        checked.node_types.insert((0, 19, 20), Type::Str);
+        checked.node_types.insert((0, 21, 22), Type::Str);
+        checked.node_types.insert((0, 23, 24), Type::Str);
+        checked.node_types.insert((0, 29, 30), Type::Str);
+        checked.node_types.insert((0, 31, 32), Type::Str);
+        checked.node_types.insert((0, 39, 40), Type::Str);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("mn_drop_MnStr"));
@@ -13100,14 +15516,14 @@ mod tests {
         let mut checked = empty_checked(Program {
             items: vec![Item::Test(test_decl)],
         });
-        checked.node_types.insert((7, 8), Type::Int32);
-        checked.node_types.insert((9, 10), Type::Int32);
-        checked.node_types.insert((17, 18), Type::Byte);
-        checked.node_types.insert((19, 20), Type::Byte);
-        checked.node_types.insert((29, 30), Type::Int);
-        checked.node_types.insert((43, 44), Type::Str);
+        checked.node_types.insert((0, 7, 8), Type::Int32);
+        checked.node_types.insert((0, 9, 10), Type::Int32);
+        checked.node_types.insert((0, 17, 18), Type::Byte);
+        checked.node_types.insert((0, 19, 20), Type::Byte);
+        checked.node_types.insert((0, 29, 30), Type::Int);
+        checked.node_types.insert((0, 43, 44), Type::Str);
         checked.node_types.insert(
-            (57, 58),
+            (0, 57, 58),
             Type::Result(Box::new(Type::Int32), Box::new(Type::Str)),
         );
 
@@ -13661,33 +16077,33 @@ mod tests {
         );
         checked
             .method_targets
-            .insert((117, 118), ("Counter".into(), "new".into()));
+            .insert((0, 117, 118), ("Counter".into(), "new".into()));
         checked
             .method_targets
-            .insert((127, 128), ("Counter".into(), "inc".into()));
+            .insert((0, 127, 128), ("Counter".into(), "inc".into()));
         checked
             .method_targets
-            .insert((135, 136), ("Counter".into(), "get".into()));
-        checked.generic_calls.insert((147, 148), vec![Type::Int]);
-        checked.generic_calls.insert((149, 150), vec![Type::Int]);
-        checked.generic_calls.insert((169, 170), vec![Type::Str]);
-        checked.node_types.insert((97, 98), Type::TypeParam("T".into()));
-        checked.node_types.insert((99, 100), Type::TypeParam("T".into()));
-        checked.node_types.insert((101, 102), Type::TypeParam("T".into()));
+            .insert((0, 135, 136), ("Counter".into(), "get".into()));
+        checked.generic_calls.insert((0, 147, 148), vec![Type::Int]);
+        checked.generic_calls.insert((0, 149, 150), vec![Type::Int]);
+        checked.generic_calls.insert((0, 169, 170), vec![Type::Str]);
+        checked.node_types.insert((0, 97, 98), Type::TypeParam("T".into()));
+        checked.node_types.insert((0, 99, 100), Type::TypeParam("T".into()));
+        checked.node_types.insert((0, 101, 102), Type::TypeParam("T".into()));
         checked
             .node_types
-            .insert((117, 118), Type::Struct("Counter".into()));
+            .insert((0, 117, 118), Type::Struct("Counter".into()));
         checked
             .node_types
-            .insert((119, 120), Type::Struct("Counter".into()));
-        checked.node_types.insert((135, 136), Type::Int);
+            .insert((0, 119, 120), Type::Struct("Counter".into()));
+        checked.node_types.insert((0, 135, 136), Type::Int);
         checked
             .node_types
-            .insert((149, 150), Type::GenericStruct("Box".into(), vec![Type::Int]));
+            .insert((0, 149, 150), Type::GenericStruct("Box".into(), vec![Type::Int]));
         checked
             .node_types
-            .insert((151, 152), Type::GenericStruct("Box".into(), vec![Type::Int]));
-        checked.node_types.insert((169, 170), Type::Str);
+            .insert((0, 151, 152), Type::GenericStruct("Box".into(), vec![Type::Int]));
+        checked.node_types.insert((0, 169, 170), Type::Str);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("mn_method_Counter_new"));
@@ -14075,19 +16491,19 @@ mod tests {
         let mut checked = empty_checked(Program {
             items: vec![Item::Test(test_decl)],
         });
-        checked.node_types.insert((5, 6), map_ty.clone());
-        checked.node_types.insert((7, 8), map_ty.clone());
-        checked.node_types.insert((19, 20), map_ty.clone());
-        checked.node_types.insert((21, 22), map_ty);
+        checked.node_types.insert((0, 5, 6), map_ty.clone());
+        checked.node_types.insert((0, 7, 8), map_ty.clone());
+        checked.node_types.insert((0, 19, 20), map_ty.clone());
+        checked.node_types.insert((0, 21, 22), map_ty);
         checked
             .node_types
-            .insert((53, 54), Type::Option(Box::new(Type::Int)));
-        checked.node_types.insert((57, 58), Type::Int);
+            .insert((0, 53, 54), Type::Option(Box::new(Type::Int)));
+        checked.node_types.insert((0, 57, 58), Type::Int);
         checked
             .node_types
-            .insert((81, 82), Type::List(Box::new(Type::Str)));
-        checked.node_types.insert((95, 96), set_ty.clone());
-        checked.node_types.insert((97, 98), set_ty);
+            .insert((0, 81, 82), Type::List(Box::new(Type::Str)));
+        checked.node_types.insert((0, 95, 96), set_ty.clone());
+        checked.node_types.insert((0, 97, 98), set_ty);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("MnMap_MnStr_int64_t"));
@@ -14392,30 +16808,30 @@ mod tests {
         checked.json_types.insert(Type::Struct("Cfg".into()));
         checked
             .node_types
-            .insert((35, 36), Type::Distinct("Port".into()));
+            .insert((0, 35, 36), Type::Distinct("Port".into()));
         checked
             .node_types
-            .insert((39, 40), Type::List(Box::new(Type::Str)));
+            .insert((0, 39, 40), Type::List(Box::new(Type::Str)));
         checked
             .node_types
-            .insert((41, 42), Type::Option(Box::new(Type::Str)));
+            .insert((0, 41, 42), Type::Option(Box::new(Type::Str)));
         checked
             .node_types
-            .insert((43, 44), Type::Struct("Cfg".into()));
+            .insert((0, 43, 44), Type::Struct("Cfg".into()));
         checked
             .node_types
-            .insert((45, 46), Type::Struct("Cfg".into()));
+            .insert((0, 45, 46), Type::Struct("Cfg".into()));
         checked
             .node_types
-            .insert((51, 52), Type::Struct("Cfg".into()));
-        checked.node_types.insert((53, 54), Type::Str);
-        checked.node_types.insert((55, 56), Type::Str);
+            .insert((0, 51, 52), Type::Struct("Cfg".into()));
+        checked.node_types.insert((0, 53, 54), Type::Str);
+        checked.node_types.insert((0, 55, 56), Type::Str);
         checked.node_types.insert(
-            (67, 68),
+            (0, 67, 68),
             Type::Result(Box::new(Type::Struct("Cfg".into())), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (85, 86),
+            (0, 85, 86),
             Type::Result(Box::new(Type::Struct("Cfg".into())), Box::new(Type::Str)),
         );
 
@@ -14683,29 +17099,29 @@ mod tests {
             },
         );
         checked.node_types.insert(
-            (13, 14),
+            (0, 13, 14),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (15, 16),
+            (0, 15, 16),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
-        checked.node_types.insert((23, 24), Type::Str);
-        checked.node_types.insert((27, 28), Type::Int);
-        checked.node_types.insert((39, 40), Type::Int);
+        checked.node_types.insert((0, 23, 24), Type::Str);
+        checked.node_types.insert((0, 27, 28), Type::Int);
+        checked.node_types.insert((0, 39, 40), Type::Int);
         checked
             .node_types
-            .insert((57, 58), Type::Task(Box::new(Type::Int)));
+            .insert((0, 57, 58), Type::Task(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((59, 60), Type::Task(Box::new(Type::Int)));
+            .insert((0, 59, 60), Type::Task(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((67, 68), Type::Task(Box::new(Type::Int)));
+            .insert((0, 67, 68), Type::Task(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((69, 70), Type::Task(Box::new(Type::Int)));
-        checked.node_types.insert((77, 78), Type::Int);
+            .insert((0, 69, 70), Type::Task(Box::new(Type::Int)));
+        checked.node_types.insert((0, 77, 78), Type::Int);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("#include <pthread.h>"));
@@ -15260,52 +17676,52 @@ mod tests {
             params: vec![Type::Str],
             ret: Box::new(Type::Unit),
         };
-        checked.node_types.insert((1, 2), Type::Str);
-        checked.node_types.insert((3, 4), Type::Str);
-        checked.node_types.insert((5, 6), Type::Int);
-        checked.node_types.insert((7, 8), Type::Int);
-        checked.node_types.insert((19, 20), Type::Str);
-        checked.node_types.insert((27, 28), fn_str_str.clone());
-        checked.node_types.insert((29, 30), fn_str_str.clone());
-        checked.node_types.insert((31, 32), fn_str_str.clone());
-        checked.node_types.insert((33, 34), fn_str_str);
-        checked.node_types.insert((41, 42), Type::Str);
+        checked.node_types.insert((0, 1, 2), Type::Str);
+        checked.node_types.insert((0, 3, 4), Type::Str);
+        checked.node_types.insert((0, 5, 6), Type::Int);
+        checked.node_types.insert((0, 7, 8), Type::Int);
+        checked.node_types.insert((0, 19, 20), Type::Str);
+        checked.node_types.insert((0, 27, 28), fn_str_str.clone());
+        checked.node_types.insert((0, 29, 30), fn_str_str.clone());
+        checked.node_types.insert((0, 31, 32), fn_str_str.clone());
+        checked.node_types.insert((0, 33, 34), fn_str_str);
+        checked.node_types.insert((0, 41, 42), Type::Str);
         checked
             .closure_captures
-            .insert((27, 28), vec![("prefix".into(), Type::Str)]);
+            .insert((0, 27, 28), vec![("prefix".into(), Type::Str)]);
         checked
             .node_types
-            .insert((55, 56), Type::List(Box::new(Type::Int)));
+            .insert((0, 55, 56), Type::List(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((57, 58), Type::List(Box::new(Type::Int)));
-        checked.node_types.insert((75, 76), fn_int_int);
+            .insert((0, 57, 58), Type::List(Box::new(Type::Int)));
+        checked.node_types.insert((0, 75, 76), fn_int_int);
         checked
             .node_types
-            .insert((77, 78), Type::List(Box::new(Type::Int)));
+            .insert((0, 77, 78), Type::List(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((79, 80), Type::List(Box::new(Type::Int)));
+            .insert((0, 79, 80), Type::List(Box::new(Type::Int)));
         checked
             .closure_captures
-            .insert((75, 76), vec![("factor".into(), Type::Int)]);
-        checked.node_types.insert((97, 98), fn_int_bool.clone());
+            .insert((0, 75, 76), vec![("factor".into(), Type::Int)]);
+        checked.node_types.insert((0, 97, 98), fn_int_bool.clone());
         checked
             .node_types
-            .insert((99, 100), Type::List(Box::new(Type::Int)));
+            .insert((0, 99, 100), Type::List(Box::new(Type::Int)));
         checked
             .node_types
-            .insert((101, 102), Type::List(Box::new(Type::Int)));
-        checked.node_types.insert((133, 134), fn_int_bool.clone());
-        checked.node_types.insert((157, 158), fn_int_bool);
-        checked.node_types.insert((181, 182), fn_int_str);
+            .insert((0, 101, 102), Type::List(Box::new(Type::Int)));
+        checked.node_types.insert((0, 133, 134), fn_int_bool.clone());
+        checked.node_types.insert((0, 157, 158), fn_int_bool);
+        checked.node_types.insert((0, 181, 182), fn_int_str);
         checked
             .node_types
-            .insert((183, 184), Type::List(Box::new(Type::Str)));
+            .insert((0, 183, 184), Type::List(Box::new(Type::Str)));
         checked
             .node_types
-            .insert((185, 186), Type::List(Box::new(Type::Str)));
-        checked.node_types.insert((205, 206), fn_str_unit);
+            .insert((0, 185, 186), Type::List(Box::new(Type::Str)));
+        checked.node_types.insert((0, 205, 206), fn_str_unit);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("_MnClosEnv_"));
@@ -15478,8 +17894,8 @@ mod tests {
                 ret: Type::Str,
             },
         );
-        checked.node_types.insert((29, 30), Type::Int);
-        checked.node_types.insert((41, 42), Type::Str);
+        checked.node_types.insert((0, 29, 30), Type::Int);
+        checked.node_types.insert((0, 41, 42), Type::Str);
 
         let c = generate_c(&checked, true);
         assert!(c.contains("extern int64_t mn_test_add_len(const char*, int64_t);"));
@@ -16129,35 +18545,35 @@ const char* mn_test_greet(const char* name) {
             params: vec![Type::Struct("HttpReq".into())],
             ret: Box::new(Type::Struct("HttpRes".into())),
         };
-        checked.node_types.insert((65, 66), fn_req_res);
+        checked.node_types.insert((0, 65, 66), fn_req_res);
         checked.node_types.insert(
-            (67, 68),
+            (0, 67, 68),
             Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (69, 70),
+            (0, 69, 70),
             Type::Result(Box::new(Type::Unit), Box::new(Type::Str)),
         );
         checked
             .node_types
-            .insert((91, 92), Type::Task(Box::new(Type::Bool)));
+            .insert((0, 91, 92), Type::Task(Box::new(Type::Bool)));
         checked
             .node_types
-            .insert((93, 94), Type::Task(Box::new(Type::Bool)));
+            .insert((0, 93, 94), Type::Task(Box::new(Type::Bool)));
         checked.node_types.insert(
-            (125, 126),
+            (0, 125, 126),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (127, 128),
+            (0, 127, 128),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (179, 180),
+            (0, 179, 180),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
         checked.node_types.insert(
-            (181, 182),
+            (0, 181, 182),
             Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
         );
 
@@ -16641,7 +19057,7 @@ const char* mn_test_greet(const char* name) {
             items: vec![Item::Test(test_decl)],
         });
         checked.needs_sqlite = true;
-        checked.node_types.insert((17, 18), Type::List(Box::new(Type::Str)));
+        checked.node_types.insert((0, 17, 18), Type::List(Box::new(Type::Str)));
 
         let c = generate_c(&checked, true);
         assert!(c.contains("#include <sqlite3.h>"));
@@ -16795,5 +19211,197 @@ const char* mn_test_greet(const char* name) {
         );
         assert_eq!(code, 0);
         assert!(stdout.contains("[PASS] https tls compile and mock"));
+    }
+
+    fn check_src_for_codegen(src: &str) -> CheckedProgram {
+        let (tokens, lex_diags) = crate::lexer::tokenize(src);
+        assert!(!lex_diags.has_errors(), "lex errors: {:?}", lex_diags.items);
+        let (prog, parse_diags) = crate::parser::parse(&tokens);
+        assert!(!parse_diags.has_errors(), "parse errors: {:?}", parse_diags.items);
+        let (checked, diags) = crate::checker::check(&prog);
+        assert!(!diags.has_errors(), "check errors: {:?}", diags.items);
+        checked
+    }
+
+    #[test]
+    fn test_list_filled_set_and_float_math_parse_codegen() {
+        let src = r#"
+test "list filled set and float math parse" {
+    let mut xs = List.filled[Int](3, 7)
+    assert_eq(xs.len(), 3)
+    assert_eq(xs.get(0), Some(7))
+    assert(xs.set(1, 42))
+    assert_eq(xs.get(1), Some(42))
+    assert(not xs.set(-1, 99))
+    assert(not xs.set(3, 99))
+
+    assert_eq(Float.sqrt(9.0), 3.0)
+    assert_eq(Float.pow(2.0, 3.0), 8.0)
+
+    match Float.parse("2.5") {
+        Ok(v) => assert_eq(v, 2.5)
+        Err(_) => assert(false)
+    }
+    match Float.parse("not-a-float") {
+        Ok(_) => assert(false)
+        Err(_) => assert(true)
+    }
+}
+"#;
+        let checked = check_src_for_codegen(src);
+        let c = generate_c(&checked, true);
+        let (code, stdout, _) = compile_and_run_c(&c, "list_filled_set_float");
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] list filled set and float math parse"));
+    }
+
+    #[test]
+    fn test_extern_fn_buffer_ffi_codegen() {
+        let src = r#"
+extern "mn_test_sum_f64" fn sum_f64(xs: List[Float], n: Int) -> Float
+extern "mn_test_sum_i64" fn sum_i64(xs: List[Int], n: Int) -> Int
+extern "mn_test_sum_i32" fn sum_i32(xs: List[Int32], n: Int) -> Int32
+extern "mn_test_sum_u8" fn sum_u8(xs: List[Byte], n: Int) -> Int
+
+fn run_buffer_ffi() uses(Ffi) {
+    let mut fs = List.filled[Float](3, 1.5)
+    assert(fs.set(1, 2.5))
+    assert_eq(sum_f64(fs, fs.len()), 5.5)
+
+    let mut ints = List.filled[Int](2, 10)
+    assert(ints.set(1, 20))
+    assert_eq(sum_i64(ints, ints.len()), 30)
+
+    let mut i32s = List.filled[Int32](2, Int32(3))
+    assert(i32s.set(1, Int32(4)))
+    assert_eq(sum_i32(i32s, i32s.len()), Int32(7))
+
+    let mut u8s = List.filled[Byte](2, Byte(5))
+    assert(u8s.set(1, Byte(6)))
+    assert_eq(sum_u8(u8s, u8s.len()), 11)
+}
+
+test "extern buffer ffi" {
+    run_buffer_ffi()
+}
+"#;
+        let checked = check_src_for_codegen(src);
+        let c = generate_c(&checked, true);
+        assert!(c.contains("extern double mn_test_sum_f64(double*, int64_t);"));
+        assert!(c.contains("extern int64_t mn_test_sum_i64(int64_t*, int64_t);"));
+        assert!(c.contains("extern int32_t mn_test_sum_i32(int32_t*, int64_t);"));
+        assert!(c.contains("extern int64_t mn_test_sum_u8(uint8_t*, int64_t);"));
+        assert!(c.contains("mn_test_sum_f64(mn_v_xs.data, mn_v_n)"));
+
+        let extra_c = r#"
+#include <stdint.h>
+double mn_test_sum_f64(double* xs, int64_t n) {
+    double s = 0.0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}
+int64_t mn_test_sum_i64(int64_t* xs, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}
+int32_t mn_test_sum_i32(int32_t* xs, int64_t n) {
+    int32_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}
+int64_t mn_test_sum_u8(uint8_t* xs, int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += xs[i];
+    return s;
+}
+"#;
+        let (code, stdout, _) =
+            compile_and_run_c_with_libs(&c, Some(extra_c), "extern_buf_ffi", "-O2", false, &[]);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] extern buffer ffi"));
+    }
+
+    #[test]
+    fn test_operator_traits_codegen() {
+        let src = r#"
+trait Add {
+    fn add(self, other: Self) -> Self
+}
+trait Sub {
+    fn sub(self, other: Self) -> Self
+}
+trait Mul {
+    fn mul(self, s: Float) -> Self
+}
+trait Div {
+    fn div(self, s: Float) -> Self
+}
+
+struct Vec2 {
+    x: Float
+    y: Float
+}
+
+impl Add for Vec2 {
+    fn add(self, other: Self) -> Self {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+impl Sub for Vec2 {
+    fn sub(self, other: Self) -> Self {
+        Vec2 { x: self.x - other.x, y: self.y - other.y }
+    }
+}
+impl Mul for Vec2 {
+    fn mul(self, s: Float) -> Self {
+        Vec2 { x: self.x * s, y: self.y * s }
+    }
+}
+impl Div for Vec2 {
+    fn div(self, s: Float) -> Self {
+        Vec2 { x: self.x / s, y: self.y / s }
+    }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl[T] Add for Pair[T] {
+    fn add(self, other: Self) -> Self {
+        Pair { a: self.a, b: other.b }
+    }
+}
+
+test "operator traits" {
+    let v1 = Vec2 { x: 1.0, y: 2.0 }
+    let v2 = Vec2 { x: 3.0, y: 4.0 }
+    let sum = v1 + v2
+    assert_eq(sum.x, 4.0)
+    assert_eq(sum.y, 6.0)
+    let diff = v2 - v1
+    assert_eq(diff.x, 2.0)
+    assert_eq(diff.y, 2.0)
+    let scaled = v1 * 3.0
+    assert_eq(scaled.x, 3.0)
+    assert_eq(scaled.y, 6.0)
+    let halved = v2 / 2.0
+    assert_eq(halved.x, 1.5)
+    assert_eq(halved.y, 2.0)
+
+    let p1 = Pair[Int] { a: 10, b: 20 }
+    let p2 = Pair[Int] { a: 1, b: 2 }
+    let p3 = p1 + p2
+    assert_eq(p3.a, 10)
+    assert_eq(p3.b, 2)
+}
+"#;
+        let checked = check_src_for_codegen(src);
+        let c = generate_c(&checked, true);
+        let (code, stdout, _) = compile_and_run_c(&c, "op_traits");
+        assert_eq!(code, 0);
+        assert!(stdout.contains("[PASS] operator traits"));
     }
 }

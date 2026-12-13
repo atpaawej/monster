@@ -153,3 +153,37 @@ fn e2e_v03_closures_sqlite_http_and_cli_tooling() {
     assert!(doc_out.status.success());
     assert!(String::from_utf8_lossy(&doc_out.stdout).contains("Summary: ready to compile and run Monster programs."));
 }
+
+#[test]
+fn e2e_v04_features() {
+    let run_out = Command::new(monster_bin())
+        .args(["run", "examples/v04_features.mon"])
+        .output()
+        .expect("run v04_features");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("Grid: g[0,1]=9 neg[0,1]=-9"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Str: lower=monster ch=H"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("List slice: [99,30]"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("CSV rows=2 has_quote=true"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Epoch UTC: 1970-01-01"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Regex: id=# ok=#"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Zlib: monster-zlib-payload-monster-zlib-payload"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("Process: hello-proc"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("TCP: echo:ping"), "stdout:\n{}", stdout);
+
+    let test_out = Command::new(monster_bin())
+        .args(["test", "examples/v04_features.mon"])
+        .output()
+        .expect("test v04_features");
+    assert!(
+        test_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("[PASS] v04 language and stdlib features"));
+}

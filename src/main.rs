@@ -247,6 +247,13 @@ fn compile_to_native(file: &str, out_bin: &Path, test_mode: bool) -> Result<(), 
     if checked.needs_tls {
         cmd.arg("-lssl").arg("-lcrypto");
     }
+    if checked.needs_zlib {
+        cmd.arg("-lz");
+    }
+    for lib in pkg::collect_build_libs(Path::new(file)) {
+        cmd.arg(format!("-l{}", lib));
+    }
+    cmd.arg("-lm");
 
     let status = cmd.status();
     let _ = fs::remove_file(&c_path);

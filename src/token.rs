@@ -7,6 +7,7 @@ pub enum TokenKind {
     IntLit(i64),
     FloatLit(f64),
     StrLit(String),
+    FStrLit(String),
 
     // Keywords
     Fn,

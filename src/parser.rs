@@ -1770,17 +1770,68 @@ impl<'a> Parser<'a> {
                     } else {
                         self.advance();
                         self.skip_newlines();
-                        let index = self.parse_expr_with_struct_lit(true)?;
-                        self.skip_newlines();
-                        let end = self.expect(TokenKind::RBracket, "expected `]` after index")?;
-                        let span = expr.span.merge(end);
-                        expr = Expr {
-                            kind: ExprKind::Index {
-                                base: Box::new(expr),
-                                index: Box::new(index),
-                            },
-                            span,
-                        };
+                        if self.check(TokenKind::Colon) {
+                            let end = self.parse_slice_end()?;
+                            let end_span =
+                                self.expect(TokenKind::RBracket, "expected `]` after slice")?;
+                            let span = expr.span.merge(end_span);
+                            expr = Expr {
+                                kind: ExprKind::Slice {
+                                    base: Box::new(expr),
+                                    start: None,
+                                    end,
+                                },
+                                span,
+                            };
+                        } else {
+                            let e0 = self.parse_expr_with_struct_lit(true)?;
+                            self.skip_newlines();
+                            if self.check(TokenKind::Colon) {
+                                let end = self.parse_slice_end()?;
+                                let end_span =
+                                    self.expect(TokenKind::RBracket, "expected `]` after slice")?;
+                                let span = expr.span.merge(end_span);
+                                expr = Expr {
+                                    kind: ExprKind::Slice {
+                                        base: Box::new(expr),
+                                        start: Some(Box::new(e0)),
+                                        end,
+                                    },
+                                    span,
+                                };
+                            } else if self.check(TokenKind::Comma) {
+                                let mut indices = vec![e0];
+                                while self.check(TokenKind::Comma) {
+                                    self.advance();
+                                    self.skip_newlines();
+                                    indices.push(self.parse_expr_with_struct_lit(true)?);
+                                    self.skip_newlines();
+                                }
+                                let end_span = self.expect(
+                                    TokenKind::RBracket,
+                                    "expected `]` after index list",
+                                )?;
+                                let span = expr.span.merge(end_span);
+                                expr = Expr {
+                                    kind: ExprKind::IndexMulti {
+                                        base: Box::new(expr),
+                                        indices,
+                                    },
+                                    span,
+                                };
+                            } else {
+                                let end =
+                                    self.expect(TokenKind::RBracket, "expected `]` after index")?;
+                                let span = expr.span.merge(end);
+                                expr = Expr {
+                                    kind: ExprKind::Index {
+                                        base: Box::new(expr),
+                                        index: Box::new(e0),
+                                    },
+                                    span,
+                                };
+                            }
+                        }
                     }
                 }
                 TokenKind::LParen => {
@@ -1799,6 +1850,183 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    fn parse_slice_end(&mut self) -> Result<Option<Box<Expr>>, ()> {
+        self.advance(); // ':'
+        self.skip_newlines();
+        if self.check(TokenKind::RBracket) {
+            Ok(None)
+        } else {
+            let e = self.parse_expr_with_struct_lit(true)?;
+            self.skip_newlines();
+            Ok(Some(Box::new(e)))
+        }
+    }
+
+    fn parse_fstr_lit(&mut self, raw: &str, span: Span) -> Result<Expr, ()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            ExprBrace,
+            PlainStr,
+            NestedFStr,
+        }
+
+        let bytes = raw.as_bytes();
+        let mut parts = Vec::new();
+        let mut lit_buf = String::new();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if raw[i..].starts_with("{{") {
+                lit_buf.push('{');
+                i += 2;
+            } else if raw[i..].starts_with("}}") {
+                lit_buf.push('}');
+                i += 2;
+            } else if bytes[i] == b'}' {
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    "unmatched-brace",
+                    span,
+                    "unmatched `}` in f-string literal",
+                ));
+                return Err(());
+            } else if bytes[i] == b'{' {
+                if !lit_buf.is_empty() {
+                    parts.push(FStrPart::Literal(std::mem::take(&mut lit_buf)));
+                }
+                i += 1;
+                let expr_start = i;
+                let mut modes: Vec<Mode> = Vec::new();
+                let mut expr_end: Option<usize> = None;
+
+                while i < bytes.len() {
+                    match modes.last().copied() {
+                        None | Some(Mode::ExprBrace) => {
+                            if bytes[i] == b'}' {
+                                if modes.is_empty() {
+                                    expr_end = Some(i);
+                                    i += 1;
+                                    break;
+                                } else {
+                                    modes.pop();
+                                    i += 1;
+                                }
+                            } else if bytes[i] == b'{' {
+                                modes.push(Mode::ExprBrace);
+                                i += 1;
+                            } else if raw[i..].starts_with("f\"")
+                                && (i == expr_start
+                                    || (!bytes[i - 1].is_ascii_alphanumeric()
+                                        && bytes[i - 1] != b'_'))
+                            {
+                                modes.push(Mode::NestedFStr);
+                                i += 2;
+                            } else if bytes[i] == b'"' {
+                                modes.push(Mode::PlainStr);
+                                i += 1;
+                            } else {
+                                let ch = raw[i..].chars().next().unwrap();
+                                i += ch.len_utf8();
+                            }
+                        }
+                        Some(Mode::PlainStr) => {
+                            if bytes[i] == b'\\' {
+                                i += 1;
+                                if i < bytes.len() {
+                                    let ch = raw[i..].chars().next().unwrap();
+                                    i += ch.len_utf8();
+                                }
+                            } else if bytes[i] == b'"' {
+                                modes.pop();
+                                i += 1;
+                            } else {
+                                let ch = raw[i..].chars().next().unwrap();
+                                i += ch.len_utf8();
+                            }
+                        }
+                        Some(Mode::NestedFStr) => {
+                            if bytes[i] == b'\\' {
+                                i += 1;
+                                if i < bytes.len() {
+                                    let ch = raw[i..].chars().next().unwrap();
+                                    i += ch.len_utf8();
+                                }
+                            } else if raw[i..].starts_with("{{") || raw[i..].starts_with("}}") {
+                                i += 2;
+                            } else if bytes[i] == b'{' {
+                                modes.push(Mode::ExprBrace);
+                                i += 1;
+                            } else if bytes[i] == b'"' {
+                                modes.pop();
+                                i += 1;
+                            } else {
+                                let ch = raw[i..].chars().next().unwrap();
+                                i += ch.len_utf8();
+                            }
+                        }
+                    }
+                }
+
+                let Some(end) = expr_end else {
+                    self.diags.push(Diagnostic::error(
+                        "E0101",
+                        "unclosed-brace",
+                        span,
+                        "unclosed `{` in f-string literal",
+                    ));
+                    return Err(());
+                };
+
+                let sub_src = &raw[expr_start..end];
+                let (mut sub_toks, sub_lex_diags) =
+                    crate::lexer::tokenize_in_file(sub_src, span.file_id);
+                if sub_lex_diags.has_errors() {
+                    for mut d in sub_lex_diags.items {
+                        d.span = shift_fstr_span(d.span, span, expr_start);
+                        self.diags.push(d);
+                    }
+                    return Err(());
+                }
+                for tok in &mut sub_toks {
+                    tok.span = shift_fstr_span(tok.span, span, expr_start);
+                }
+                let mut sub_parser = Parser::new(&sub_toks);
+                let sub_expr = match sub_parser.parse_expr() {
+                    Ok(e) => e,
+                    Err(()) => {
+                        self.diags.extend(sub_parser.diags);
+                        return Err(());
+                    }
+                };
+                sub_parser.skip_newlines();
+                if !sub_parser.is_eof() {
+                    sub_parser.error_here(
+                        "E0101",
+                        "unexpected-token",
+                        "unexpected trailing tokens in f-string expression",
+                    );
+                    self.diags.extend(sub_parser.diags);
+                    return Err(());
+                }
+                self.diags.extend(sub_parser.diags);
+                parts.push(FStrPart::Expr(Box::new(sub_expr)));
+            } else {
+                let ch = raw[i..].chars().next().unwrap();
+                lit_buf.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+
+        if !lit_buf.is_empty() {
+            parts.push(FStrPart::Literal(lit_buf));
+        }
+
+        Ok(Expr {
+            kind: ExprKind::FStr(parts),
+            span,
+        })
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>, ()> {
@@ -1870,6 +2098,11 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Str(s),
                     span,
                 })
+            }
+            TokenKind::FStrLit(raw) => {
+                let span = self.current_span();
+                self.advance();
+                self.parse_fstr_lit(&raw, span)
             }
             TokenKind::Ident(name) => {
                 let start = self.current_span();
@@ -2106,12 +2339,27 @@ fn pattern_span(p: &Pattern) -> Span {
     }
 }
 
+fn shift_fstr_span(s: Span, outer: Span, expr_start_in_raw: usize) -> Span {
+    let base_off = outer.start + 2 + expr_start_in_raw;
+    let base_col = outer.col + 2 + expr_start_in_raw;
+    Span {
+        file_id: outer.file_id,
+        start: base_off + s.start,
+        end: base_off + s.end,
+        line: outer.line,
+        col: base_col + s.col.saturating_sub(1),
+        end_line: outer.line,
+        end_col: base_col + s.end_col.saturating_sub(1),
+    }
+}
+
 fn token_desc(kind: &TokenKind) -> &'static str {
     match kind {
         TokenKind::Ident(_) => "identifier",
         TokenKind::IntLit(_) => "integer literal",
         TokenKind::FloatLit(_) => "float literal",
         TokenKind::StrLit(_) => "string literal",
+        TokenKind::FStrLit(_) => "f-string literal",
         TokenKind::Fn => "`fn`",
         TokenKind::Let => "`let`",
         TokenKind::Mut => "`mut`",
@@ -2997,5 +3245,115 @@ fn apply(f: fn(Int, Int) -> Int, cb: fn(Str), a: Int, b: Int) -> fn() -> Int {
             .items
             .iter()
             .any(|i| matches!(i, Item::Fn(f) if f.name == "tail")));
+    }
+
+    #[test]
+    fn parse_fstr_index_multi_and_slice() {
+        let src = r#"
+fn main() {
+    let s1 = f"hello {name}, {a + 1}!"
+    let s2 = f"escaped {{braces}} and {m["k"]}"
+    let m1 = a[i, j]
+    let m2 = a[i, j, k + 1]
+    let sl1 = a[1:3]
+    let sl2 = a[:3]
+    let sl3 = a[1:]
+    let sl4 = a[:]
+    a[i, j] = v
+}
+"#;
+        let prog = parse_ok(src);
+        let Item::Fn(f) = &prog.items[0] else {
+            panic!("expected fn");
+        };
+
+        // s1: f"hello {name}, {a + 1}!"
+        let Stmt::Let { value: s1, .. } = &f.body.stmts[0] else {
+            panic!("expected s1");
+        };
+        let ExprKind::FStr(parts1) = &s1.kind else {
+            panic!("expected FStr, got {:?}", s1.kind);
+        };
+        assert_eq!(parts1.len(), 5);
+        assert!(matches!(&parts1[0], FStrPart::Literal(s) if s == "hello "));
+        assert!(matches!(&parts1[1], FStrPart::Expr(e) if matches!(&e.kind, ExprKind::Ident(n) if n == "name")));
+        assert!(matches!(&parts1[2], FStrPart::Literal(s) if s == ", "));
+        assert!(matches!(&parts1[3], FStrPart::Expr(e) if matches!(&e.kind, ExprKind::Binary { op: BinOp::Add, .. })));
+        assert!(matches!(&parts1[4], FStrPart::Literal(s) if s == "!"));
+
+        // s2: f"escaped {{braces}} and {m["k"]}"
+        let Stmt::Let { value: s2, .. } = &f.body.stmts[1] else {
+            panic!("expected s2");
+        };
+        let ExprKind::FStr(parts2) = &s2.kind else {
+            panic!("expected FStr, got {:?}", s2.kind);
+        };
+        assert_eq!(parts2.len(), 2);
+        assert!(matches!(&parts2[0], FStrPart::Literal(s) if s == "escaped {braces} and "));
+        assert!(matches!(&parts2[1], FStrPart::Expr(e) if matches!(&e.kind, ExprKind::Index { .. })));
+
+        // m1: a[i, j]
+        let Stmt::Let { value: m1, .. } = &f.body.stmts[2] else {
+            panic!("expected m1");
+        };
+        assert!(matches!(
+            &m1.kind,
+            ExprKind::IndexMulti { indices, .. } if indices.len() == 2
+        ));
+
+        // m2: a[i, j, k + 1]
+        let Stmt::Let { value: m2, .. } = &f.body.stmts[3] else {
+            panic!("expected m2");
+        };
+        assert!(matches!(
+            &m2.kind,
+            ExprKind::IndexMulti { indices, .. } if indices.len() == 3
+        ));
+
+        // sl1: a[1:3]
+        let Stmt::Let { value: sl1, .. } = &f.body.stmts[4] else {
+            panic!("expected sl1");
+        };
+        assert!(matches!(
+            &sl1.kind,
+            ExprKind::Slice { start: Some(_), end: Some(_), .. }
+        ));
+
+        // sl2: a[:3]
+        let Stmt::Let { value: sl2, .. } = &f.body.stmts[5] else {
+            panic!("expected sl2");
+        };
+        assert!(matches!(
+            &sl2.kind,
+            ExprKind::Slice { start: None, end: Some(_), .. }
+        ));
+
+        // sl3: a[1:]
+        let Stmt::Let { value: sl3, .. } = &f.body.stmts[6] else {
+            panic!("expected sl3");
+        };
+        assert!(matches!(
+            &sl3.kind,
+            ExprKind::Slice { start: Some(_), end: None, .. }
+        ));
+
+        // sl4: a[:]
+        let Stmt::Let { value: sl4, .. } = &f.body.stmts[7] else {
+            panic!("expected sl4");
+        };
+        assert!(matches!(
+            &sl4.kind,
+            ExprKind::Slice { start: None, end: None, .. }
+        ));
+
+        // a[i, j] = v
+        let Stmt::Assign { target, value, .. } = &f.body.stmts[8] else {
+            panic!("expected Assign, got {:?}", f.body.stmts[8]);
+        };
+        assert!(matches!(
+            &target.kind,
+            ExprKind::IndexMulti { indices, .. } if indices.len() == 2
+        ));
+        assert!(matches!(&value.kind, ExprKind::Ident(n) if n == "v"));
     }
 }

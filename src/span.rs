@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
+    pub file_id: u32,
     pub start: usize,
     pub end: usize,
     pub line: usize,
@@ -18,6 +19,27 @@ impl Span {
         end_col: usize,
     ) -> Self {
         Self {
+            file_id: 0,
+            start,
+            end,
+            line,
+            col,
+            end_line,
+            end_col,
+        }
+    }
+
+    pub fn new_in_file(
+        file_id: u32,
+        start: usize,
+        end: usize,
+        line: usize,
+        col: usize,
+        end_line: usize,
+        end_col: usize,
+    ) -> Self {
+        Self {
+            file_id,
             start,
             end,
             line,
@@ -45,6 +67,7 @@ impl Span {
             (other.end, other.end_line, other.end_col)
         };
         Span {
+            file_id: self.file_id,
             start,
             end,
             line,

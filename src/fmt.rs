@@ -517,11 +517,14 @@ fn expr_prec(kind: &ExprKind) -> u8 {
         ExprKind::Try(_)
         | ExprKind::Field { .. }
         | ExprKind::Index { .. }
+        | ExprKind::IndexMulti { .. }
+        | ExprKind::Slice { .. }
         | ExprKind::Call { .. } => PREC_POSTFIX,
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::FStr(_)
         | ExprKind::Unit
         | ExprKind::Ident(_)
         | ExprKind::List(_)
@@ -573,6 +576,9 @@ fn fmt_expr_inner(
         }
         ExprKind::Str(s) => {
             fmt_string_lit(s, out);
+        }
+        ExprKind::FStr(parts) => {
+            fmt_fstr_lit(parts, indent, out);
         }
         ExprKind::Unit => out.push_str("()"),
         ExprKind::Ident(name) => out.push_str(name),
@@ -641,6 +647,29 @@ fn fmt_expr_inner(
             fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
             out.push('[');
             fmt_expr(index, PREC_LOWEST, indent, false, out);
+            out.push(']');
+        }
+        ExprKind::IndexMulti { base, indices } => {
+            fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
+            out.push('[');
+            for (i, idx) in indices.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(idx, PREC_LOWEST, indent, false, out);
+            }
+            out.push(']');
+        }
+        ExprKind::Slice { base, start, end } => {
+            fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
+            out.push('[');
+            if let Some(s) = start {
+                fmt_expr(s, PREC_LOWEST, indent, false, out);
+            }
+            out.push(':');
+            if let Some(e) = end {
+                fmt_expr(e, PREC_LOWEST, indent, false, out);
+            }
             out.push(']');
         }
         ExprKind::Call {
@@ -845,17 +874,44 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
     }
 }
 
+fn push_escaped_str_char(ch: char, out: &mut String) {
+    match ch {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\\' => out.push_str("\\\\"),
+        '"' => out.push_str("\\\""),
+        '\0' => out.push_str("\\0"),
+        c => out.push(c),
+    }
+}
+
 fn fmt_string_lit(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\0' => out.push_str("\\0"),
-            c => out.push(c),
+        push_escaped_str_char(ch, out);
+    }
+    out.push('"');
+}
+
+fn fmt_fstr_lit(parts: &[FStrPart], indent: usize, out: &mut String) {
+    out.push_str("f\"");
+    for part in parts {
+        match part {
+            FStrPart::Literal(s) => {
+                for ch in s.chars() {
+                    match ch {
+                        '{' => out.push_str("{{"),
+                        '}' => out.push_str("}}"),
+                        c => push_escaped_str_char(c, out),
+                    }
+                }
+            }
+            FStrPart::Expr(e) => {
+                out.push('{');
+                fmt_expr(e, PREC_LOWEST, indent, false, out);
+                out.push('}');
+            }
         }
     }
     out.push('"');

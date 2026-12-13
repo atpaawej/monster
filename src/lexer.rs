@@ -3,6 +3,7 @@ use crate::span::Span;
 use crate::token::{Token, TokenKind};
 
 struct Lexer<'a> {
+    file_id: u32,
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -12,8 +13,9 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new_in_file(src: &'a str, file_id: u32) -> Self {
         Self {
+            file_id,
             src,
             bytes: src.as_bytes(),
             pos: 0,
@@ -21,6 +23,18 @@ impl<'a> Lexer<'a> {
             col: 1,
             diags: DiagnosticBag::new(),
         }
+    }
+
+    fn span_from(&self, start_pos: usize, start_line: usize, start_col: usize) -> Span {
+        Span::new_in_file(
+            self.file_id,
+            start_pos,
+            self.pos,
+            start_line,
+            start_col,
+            self.line,
+            self.col,
+        )
     }
 
     fn is_eof(&self) -> bool {
@@ -86,7 +100,8 @@ impl<'a> Lexer<'a> {
                         self.advance_ascii();
                         tokens.push(Token {
                             kind: TokenKind::Newline,
-                            span: Span::new(
+                            span: Span::new_in_file(
+                                self.file_id,
                                 start_pos,
                                 self.pos,
                                 start_line,
@@ -101,7 +116,8 @@ impl<'a> Lexer<'a> {
                     self.advance_ascii();
                     tokens.push(Token {
                         kind: TokenKind::Newline,
-                        span: Span::new(
+                        span: Span::new_in_file(
+                            self.file_id,
                             start_pos,
                             self.pos,
                             start_line,
@@ -126,8 +142,15 @@ impl<'a> Lexer<'a> {
                     tokens.push(tok);
                 }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                    let tok = self.lex_ident_or_keyword(start_pos, start_line, start_col);
-                    tokens.push(tok);
+                    if self.bytes.get(self.pos) == Some(&b'f')
+                        && self.bytes.get(self.pos + 1) == Some(&b'"')
+                    {
+                        let tok = self.lex_f_string(start_pos, start_line, start_col);
+                        tokens.push(tok);
+                    } else {
+                        let tok = self.lex_ident_or_keyword(start_pos, start_line, start_col);
+                        tokens.push(tok);
+                    }
                 }
                 b'(' => {
                     self.advance_ascii();
@@ -328,14 +351,7 @@ impl<'a> Lexer<'a> {
                 }
                 _ => {
                     let ch = self.advance_char().unwrap();
-                    let span = Span::new(
-                        start_pos,
-                        self.pos,
-                        start_line,
-                        start_col,
-                        self.line,
-                        self.col,
-                    );
+                    let span = self.span_from(start_pos, start_line, start_col);
                     self.diags.push(Diagnostic::error(
                         "E0001",
                         "invalid-char",
@@ -348,14 +364,7 @@ impl<'a> Lexer<'a> {
 
         tokens.push(Token {
             kind: TokenKind::Eof,
-            span: Span::new(
-                self.pos,
-                self.pos,
-                self.line,
-                self.col,
-                self.line,
-                self.col,
-            ),
+            span: self.span_from(self.pos, self.line, self.col),
         });
 
         tokens
@@ -370,14 +379,7 @@ impl<'a> Lexer<'a> {
     ) -> Token {
         Token {
             kind,
-            span: Span::new(
-                start_pos,
-                self.pos,
-                start_line,
-                start_col,
-                self.line,
-                self.col,
-            ),
+            span: self.span_from(start_pos, start_line, start_col),
         }
     }
 
@@ -406,14 +408,7 @@ impl<'a> Lexer<'a> {
             self.advance_char();
         }
         if !closed {
-            let span = Span::new(
-                start_pos,
-                self.pos,
-                start_line,
-                start_col,
-                self.line,
-                self.col,
-            );
+            let span = self.span_from(start_pos, start_line, start_col);
             self.diags.push(
                 Diagnostic::error(
                     "E0002",
@@ -423,6 +418,61 @@ impl<'a> Lexer<'a> {
                 )
                 .with_hint("add a closing `*/`"),
             );
+        }
+    }
+
+    fn lex_string_escape(&mut self, out: &mut String) -> bool {
+        let esc_pos = self.pos;
+        let esc_line = self.line;
+        let esc_col = self.col;
+        self.advance_ascii(); // '\'
+        match self.peek_char() {
+            Some('n') => {
+                self.advance_ascii();
+                out.push('\n');
+                true
+            }
+            Some('r') => {
+                self.advance_ascii();
+                out.push('\r');
+                true
+            }
+            Some('t') => {
+                self.advance_ascii();
+                out.push('\t');
+                true
+            }
+            Some('\\') => {
+                self.advance_ascii();
+                out.push('\\');
+                true
+            }
+            Some('"') => {
+                self.advance_ascii();
+                out.push('"');
+                true
+            }
+            Some('0') => {
+                self.advance_ascii();
+                out.push('\0');
+                true
+            }
+            Some(other) if other != '\n' && other != '\r' => {
+                self.advance_char();
+                let span = self.span_from(esc_pos, esc_line, esc_col);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0003",
+                        "invalid-escape",
+                        span,
+                        format!("unknown escape sequence `\\{}`", other),
+                    )
+                    .with_hint("supported escapes are \\n, \\r, \\t, \\\\, \\\", \\0"),
+                );
+                out.push(other);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -443,59 +493,8 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 '\\' => {
-                    let esc_pos = self.pos;
-                    let esc_line = self.line;
-                    let esc_col = self.col;
-                    self.advance_ascii(); // '\'
-                    match self.peek_char() {
-                        Some('n') => {
-                            self.advance_ascii();
-                            out.push('\n');
-                        }
-                        Some('r') => {
-                            self.advance_ascii();
-                            out.push('\r');
-                        }
-                        Some('t') => {
-                            self.advance_ascii();
-                            out.push('\t');
-                        }
-                        Some('\\') => {
-                            self.advance_ascii();
-                            out.push('\\');
-                        }
-                        Some('"') => {
-                            self.advance_ascii();
-                            out.push('"');
-                        }
-                        Some('0') => {
-                            self.advance_ascii();
-                            out.push('\0');
-                        }
-                        Some(other) if other != '\n' && other != '\r' => {
-                            self.advance_char();
-                            let span = Span::new(
-                                esc_pos,
-                                self.pos,
-                                esc_line,
-                                esc_col,
-                                self.line,
-                                self.col,
-                            );
-                            self.diags.push(
-                                Diagnostic::error(
-                                    "E0003",
-                                    "invalid-escape",
-                                    span,
-                                    format!("unknown escape sequence `\\{}`", other),
-                                )
-                                .with_hint("supported escapes are \\n, \\r, \\t, \\\\, \\\", \\0"),
-                            );
-                            out.push(other);
-                        }
-                        _ => {
-                            break;
-                        }
+                    if !self.lex_string_escape(&mut out) {
+                        break;
                     }
                 }
                 _ => {
@@ -505,14 +504,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let span = Span::new(
-            start_pos,
-            self.pos,
-            start_line,
-            start_col,
-            self.line,
-            self.col,
-        );
+        let span = self.span_from(start_pos, start_line, start_col);
         if !terminated {
             self.diags.push(
                 Diagnostic::error(
@@ -527,6 +519,177 @@ impl<'a> Lexer<'a> {
 
         Token {
             kind: TokenKind::StrLit(out),
+            span,
+        }
+    }
+
+    fn lex_f_string(&mut self, start_pos: usize, start_line: usize, start_col: usize) -> Token {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            ExprBrace,
+            PlainStr,
+            NestedFStr,
+        }
+
+        self.advance_ascii(); // 'f'
+        self.advance_ascii(); // opening '"'
+        let mut out = String::new();
+        let mut terminated = false;
+        let mut modes: Vec<Mode> = Vec::new();
+
+        while !self.is_eof() {
+            let ch = self.peek_char().unwrap();
+            match modes.last().copied() {
+                None => match ch {
+                    '"' => {
+                        self.advance_ascii();
+                        terminated = true;
+                        break;
+                    }
+                    '\n' | '\r' => break,
+                    '{' => {
+                        self.advance_ascii();
+                        if self.peek_byte() == Some(b'{') {
+                            self.advance_ascii();
+                            out.push_str("{{");
+                        } else {
+                            out.push('{');
+                            modes.push(Mode::ExprBrace);
+                        }
+                    }
+                    '}' => {
+                        self.advance_ascii();
+                        if self.peek_byte() == Some(b'}') {
+                            self.advance_ascii();
+                            out.push_str("}}");
+                        } else {
+                            out.push('}');
+                        }
+                    }
+                    '\\' => {
+                        if !self.lex_string_escape(&mut out) {
+                            break;
+                        }
+                    }
+                    _ => {
+                        self.advance_char();
+                        out.push(ch);
+                    }
+                },
+                Some(Mode::ExprBrace) => match ch {
+                    '"' => {
+                        self.advance_ascii();
+                        out.push('"');
+                        modes.push(Mode::PlainStr);
+                    }
+                    'f' if self.peek_byte_at(1) == Some(b'"')
+                        && !out
+                            .as_bytes()
+                            .last()
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+                    {
+                        self.advance_ascii(); // 'f'
+                        self.advance_ascii(); // '"'
+                        out.push_str("f\"");
+                        modes.push(Mode::NestedFStr);
+                    }
+                    '{' => {
+                        self.advance_ascii();
+                        out.push('{');
+                        modes.push(Mode::ExprBrace);
+                    }
+                    '}' => {
+                        self.advance_ascii();
+                        out.push('}');
+                        modes.pop();
+                    }
+                    '\n' | '\r' => break,
+                    _ => {
+                        self.advance_char();
+                        out.push(ch);
+                    }
+                },
+                Some(Mode::PlainStr) => match ch {
+                    '"' => {
+                        self.advance_ascii();
+                        out.push('"');
+                        modes.pop();
+                    }
+                    '\n' | '\r' => break,
+                    '\\' => {
+                        self.advance_ascii();
+                        out.push('\\');
+                        if let Some(next_ch) = self.peek_char() {
+                            if next_ch != '\n' && next_ch != '\r' {
+                                self.advance_char();
+                                out.push(next_ch);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.advance_char();
+                        out.push(ch);
+                    }
+                },
+                Some(Mode::NestedFStr) => match ch {
+                    '"' => {
+                        self.advance_ascii();
+                        out.push('"');
+                        modes.pop();
+                    }
+                    '\n' | '\r' => break,
+                    '{' => {
+                        self.advance_ascii();
+                        if self.peek_byte() == Some(b'{') {
+                            self.advance_ascii();
+                            out.push_str("{{");
+                        } else {
+                            out.push('{');
+                            modes.push(Mode::ExprBrace);
+                        }
+                    }
+                    '}' => {
+                        self.advance_ascii();
+                        if self.peek_byte() == Some(b'}') {
+                            self.advance_ascii();
+                            out.push_str("}}");
+                        } else {
+                            out.push('}');
+                        }
+                    }
+                    '\\' => {
+                        self.advance_ascii();
+                        out.push('\\');
+                        if let Some(next_ch) = self.peek_char() {
+                            if next_ch != '\n' && next_ch != '\r' {
+                                self.advance_char();
+                                out.push(next_ch);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.advance_char();
+                        out.push(ch);
+                    }
+                },
+            }
+        }
+
+        let span = self.span_from(start_pos, start_line, start_col);
+        if !terminated {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0002",
+                    "unterminated-string",
+                    span,
+                    "unterminated f-string literal",
+                )
+                .with_hint("add a closing `\"`"),
+            );
+        }
+
+        Token {
+            kind: TokenKind::FStrLit(out),
             span,
         }
     }
@@ -560,14 +723,7 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            let span = Span::new(
-                start_pos,
-                self.pos,
-                start_line,
-                start_col,
-                self.line,
-                self.col,
-            );
+            let span = self.span_from(start_pos, start_line, start_col);
             let val = match raw.parse::<f64>() {
                 Ok(v) if v.is_finite() => v,
                 _ => {
@@ -585,14 +741,7 @@ impl<'a> Lexer<'a> {
                 span,
             }
         } else {
-            let span = Span::new(
-                start_pos,
-                self.pos,
-                start_line,
-                start_col,
-                self.line,
-                self.col,
-            );
+            let span = self.span_from(start_pos, start_line, start_col);
             let val = match raw.parse::<i64>() {
                 Ok(v) => v,
                 Err(_) => {
@@ -678,7 +827,12 @@ impl<'a> Lexer<'a> {
 
 /// Tokenize Monster source code into a token stream and diagnostics.
 pub fn tokenize(src: &str) -> (Vec<Token>, DiagnosticBag) {
-    let mut lexer = Lexer::new(src);
+    tokenize_in_file(src, 0)
+}
+
+/// Tokenize Monster source code for a specific `file_id` so cross-module spans stay distinct.
+pub fn tokenize_in_file(src: &str, file_id: u32) -> (Vec<Token>, DiagnosticBag) {
+    let mut lexer = Lexer::new_in_file(src, file_id);
     let tokens = lexer.tokenize_all();
     (tokens, lexer.diags)
 }
@@ -908,5 +1062,36 @@ mod tests {
         let (_, d4) = tokenize("\"bad \\q escape\"");
         assert!(d4.has_errors());
         assert_eq!(d4.items[0].code, "E0003");
+    }
+
+    #[test]
+    fn lex_f_strings() {
+        let k = kinds(r#"f"hi {name}!" f"v={m["k"]}" f"esc\n\t\\\"{{x}}\"" foo"bar" f "baz""#);
+        assert_eq!(
+            k,
+            vec![
+                TokenKind::FStrLit("hi {name}!".to_string()),
+                TokenKind::FStrLit("v={m[\"k\"]}".to_string()),
+                TokenKind::FStrLit("esc\n\t\\\"{{x}}\"".to_string()),
+                TokenKind::Ident("foo".to_string()),
+                TokenKind::StrLit("bar".to_string()),
+                TokenKind::Ident("f".to_string()),
+                TokenKind::StrLit("baz".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+
+        let k_nested = kinds(r#"f"outer {Point { x: 1 }.x} {f"in {len("ab")}"} ""#);
+        assert_eq!(
+            k_nested,
+            vec![
+                TokenKind::FStrLit("outer {Point { x: 1 }.x} {f\"in {len(\"ab\")}\"} ".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+
+        let (_, d_unterm) = tokenize("f\"unclosed {x");
+        assert!(d_unterm.has_errors());
+        assert_eq!(d_unterm.items[0].code, "E0002");
     }
 }

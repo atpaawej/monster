@@ -1,0 +1,203 @@
+trait Index {
+    fn index(self, indices: List[Int]) -> Float
+}
+
+trait IndexMut {
+    fn index_set(mut self, indices: List[Int], val: Float)
+}
+
+trait Slice {
+    fn slice(self, start: Option[Int], end: Option[Int]) -> Self
+}
+
+trait Neg {
+    fn neg(self) -> Self
+}
+
+struct Grid {
+    rows: Int
+    cols: Int
+    data: List[Float]
+}
+
+impl Index for Grid {
+    fn index(self, indices: List[Int]) -> Float {
+        let r = indices[0] ?? 0
+        let c = indices[1] ?? 0
+        return self.data[r * self.cols + c] ?? 0.0
+    }
+}
+
+impl IndexMut for Grid {
+    fn index_set(mut self, indices: List[Int], val: Float) {
+        let r = indices[0] ?? 0
+        let c = indices[1] ?? 0
+        let _ok = self.data.set(r * self.cols + c, val)
+    }
+}
+
+impl Slice for Grid {
+    fn slice(self, start: Option[Int], end: Option[Int]) -> Grid {
+        let s = start ?? 0
+        let e = end ?? self.rows
+        let slice_data = self.data[s * self.cols:e * self.cols]
+        return Grid { rows: e - s, cols: self.cols, data: slice_data }
+    }
+}
+
+impl Neg for Grid {
+    fn neg(self) -> Grid {
+        let mut out: List[Float] = []
+        for v in self.data {
+            out.push(-v)
+        }
+        return Grid { rows: self.rows, cols: self.cols, data: out }
+    }
+}
+
+fn tcp_serve_once(listener: TcpListener) -> Unit uses (Net) {
+    match listener.accept() {
+        Result.Ok(conn) => {
+            match conn.read_str(256) {
+                Result.Ok(req) => {
+                    let _w = conn.write_str(f"echo:{req}")
+                }
+                Result.Err(_e) => {}
+            }
+            conn.close()
+        }
+        Result.Err(_e) => {}
+    }
+}
+
+fn tcp_client_send(port: Int, msg: Str) -> Str uses (Net) {
+    match Net.tcp_connect("127.0.0.1", port) {
+        Result.Ok(conn) => {
+            let _w = conn.write_str(msg)
+            let out = match conn.read_str(256) {
+                Result.Ok(resp) => resp
+                Result.Err(e) => f"read-err:{e}"
+            }
+            conn.close()
+            return out
+        }
+        Result.Err(e) => {
+            return f"conn-err:{e}"
+        }
+    }
+}
+
+fn tcp_roundtrip(port: Int, msg: Str) -> Str uses (Net) {
+    match Net.tcp_listen(port) {
+        Result.Err(e) => {
+            return f"listen-err:{e}"
+        }
+        Result.Ok(listener) => {
+            let mut reply = ""
+            scope {
+                let server = spawn tcp_serve_once(listener)
+                let client = spawn tcp_client_send(port, msg)
+                server.join()
+                reply = client.join()
+            }
+            listener.close()
+            return reply
+        }
+    }
+}
+
+fn main() -> Unit uses (Io, Clock, Process, Net) {
+    let mut g = Grid { rows: 2, cols: 2, data: [1.0, 2.0, 3.0, 4.0] }
+    g[0, 1] = 9.0
+    let neg_row = (-g)[0:1]
+    Io.println(f"Grid: g[0,1]={g[0, 1]} neg[0,1]={neg_row[0, 1]}")
+    Io.flush()
+    let txt = "Hello, Monster!"
+    let ch0 = txt[0] ?? "?"
+    Io.println(f"Str: lower={txt[7:14].to_lower()} ch={ch0}")
+    let mut nums = [10, 20, 30, 40]
+    nums[1] = 99
+    let mid = nums[1:3]
+    Io.println(f"List slice: [{mid[0] ?? 0},{mid[1] ?? 0}]")
+    let csv_rows = Csv.parse("name,score\nAlice,\"10,000\"\n")
+    let csv_out = Csv.encode(csv_rows)
+    let has_quote = csv_out.contains("\"10,000\"")
+    Io.println(f"CSV rows={csv_rows.len()} has_quote={has_quote}")
+    let ts = Clock.format_utc(0)
+    Io.println(f"Epoch UTC: {ts}")
+    let re_ok = match Regex.replace("[0-9]+", "id=42 ok=7", "#") {
+        Result.Ok(s) => s
+        Result.Err(e) => e
+    }
+    Io.println(f"Regex: {re_ok}")
+    let zipped = match Zlib.compress("monster-zlib-payload-monster-zlib-payload") {
+        Result.Ok(bytes) => match Zlib.decompress(bytes) {
+            Result.Ok(plain) => plain
+            Result.Err(e) => e
+        }
+        Result.Err(e) => e
+    }
+    Io.println(f"Zlib: {zipped}")
+    let proc_line = match Process.run("echo", ["hello-proc"]) {
+        Result.Ok(out) => out.stdout.trim()
+        Result.Err(e) => e
+    }
+    Io.println(f"Process: {proc_line}")
+    let tcp_msg = tcp_roundtrip(18944, "ping")
+    Io.println(f"TCP: {tcp_msg}")
+}
+
+test "v04 language and stdlib features" {
+    let mut g = Grid { rows: 2, cols: 2, data: [1.0, 2.0, 3.0, 4.0] }
+    assert_eq(g[1, 0], 3.0)
+    g[1, 0] = 7.5
+    assert_eq(g[1, 0], 7.5)
+    let ng = -g
+    assert_eq(ng[1, 0], -7.5)
+    let sub = g[1:]
+    assert_eq(sub.rows, 1)
+    assert_eq(sub[0, 0], 7.5)
+    let name = "Monster"
+    let greeting = f"Hi {name} #{1 + 2} {{ok}}"
+    assert_eq(greeting, "Hi Monster #3 {ok}")
+    assert_eq(name[1:4], "ons")
+    assert_eq(name[0] ?? "", "M")
+    assert_eq(name.to_upper(), "MONSTER")
+    assert(name.ends_with("ter"))
+    assert_eq(name.index_of("st") ?? -1, 3)
+    let mut xs = [1, 2, 3, 4]
+    xs[2] = 30
+    assert_eq(xs[:2].len(), 2)
+    assert_eq(xs[2:][0] ?? 0, 30)
+    match Regex.find_all("[0-9]+", "a12b345") {
+        Result.Ok(ms) => {
+            assert_eq(ms.len(), 2)
+            assert_eq(ms[0] ?? "", "12")
+            assert_eq(ms[1] ?? "", "345")
+        }
+        Result.Err(_e) => assert(false)
+    }
+    let parsed = Csv.parse("a,b\n1,\"x,y\"\n")
+    assert_eq(parsed.len(), 2)
+    let row1 = parsed[1] ?? []
+    assert_eq(row1[1] ?? "", "x,y")
+    match Zlib.compress("repeat-repeat-repeat") {
+        Result.Ok(c) => match Zlib.decompress(c) {
+            Result.Ok(d) => assert_eq(d, "repeat-repeat-repeat")
+            Result.Err(_e) => assert(false)
+        }
+        Result.Err(_e) => assert(false)
+    }
+    with Clock.fixed(0) {
+        assert(Clock.format_utc(0).starts_with("1970-01-01"))
+    }
+    Clock.sleep_ms(1)
+    match Process.run("echo", ["ok"]) {
+        Result.Ok(out) => {
+            assert_eq(out.code, 0)
+            assert_eq(out.stdout.trim(), "ok")
+        }
+        Result.Err(_e) => assert(false)
+    }
+    assert_eq(tcp_roundtrip(18945, "hello"), "echo:hello")
+}

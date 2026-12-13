@@ -51,6 +51,9 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
             current_section.as_deref(),
             None | Some("package") | Some("project")
         );
+        if !in_root_section {
+            continue;
+        }
 
         let Some((raw_key, raw_val)) = line.split_once('=') else {
             return Err(format!(
@@ -71,10 +74,6 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
         let val = parse_toml_string(raw_val).map_err(|e| {
             format!("{}:{}: {}", manifest_path.display(), line_no, e)
         })?;
-
-        if !in_root_section {
-            continue;
-        }
 
         match key {
             "name" => name = Some(val),
@@ -206,6 +205,7 @@ struct ModuleLoader {
     emitted_keys: HashSet<(PathBuf, Option<String>)>,
     emitted_tests: HashSet<PathBuf>,
     next_priv_id: usize,
+    next_file_id: u32,
     merged_items: Vec<Item>,
     diags: DiagnosticBag,
 }
@@ -218,9 +218,16 @@ impl ModuleLoader {
             emitted_keys: HashSet::new(),
             emitted_tests: HashSet::new(),
             next_priv_id: 1,
+            next_file_id: 0,
             merged_items: Vec::new(),
             diags: DiagnosticBag::new(),
         }
+    }
+
+    fn alloc_file_id(&mut self) -> u32 {
+        let id = self.next_file_id;
+        self.next_file_id += 1;
+        id
     }
 
     fn alloc_priv_prefix(&mut self) -> String {
@@ -274,7 +281,8 @@ impl ModuleLoader {
             }
         };
 
-        let (tokens, lex_diags) = crate::lexer::tokenize(&src);
+        let file_id = self.alloc_file_id();
+        let (tokens, lex_diags) = crate::lexer::tokenize_in_file(&src, file_id);
         let lex_failed = lex_diags.has_errors();
         self.diags.extend(lex_diags);
         if lex_failed {
@@ -796,6 +804,17 @@ impl<'a> ModuleRewriter<'a> {
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
             | ExprKind::Unit => expr.kind,
+            ExprKind::FStr(parts) => ExprKind::FStr(
+                parts
+                    .into_iter()
+                    .map(|p| match p {
+                        FStrPart::Literal(s) => FStrPart::Literal(s),
+                        FStrPart::Expr(e) => {
+                            FStrPart::Expr(Box::new(self.rewrite_expr(*e, locals)))
+                        }
+                    })
+                    .collect(),
+            ),
             ExprKind::Ident(name) => {
                 ExprKind::Ident(self.resolve_symbol_name(&name, span, locals))
             }
@@ -845,6 +864,18 @@ impl<'a> ModuleRewriter<'a> {
             ExprKind::Index { base, index } => ExprKind::Index {
                 base: Box::new(self.rewrite_expr(*base, locals)),
                 index: Box::new(self.rewrite_expr(*index, locals)),
+            },
+            ExprKind::IndexMulti { base, indices } => ExprKind::IndexMulti {
+                base: Box::new(self.rewrite_expr(*base, locals)),
+                indices: indices
+                    .into_iter()
+                    .map(|i| self.rewrite_expr(i, locals))
+                    .collect(),
+            },
+            ExprKind::Slice { base, start, end } => ExprKind::Slice {
+                base: Box::new(self.rewrite_expr(*base, locals)),
+                start: start.map(|s| Box::new(self.rewrite_expr(*s, locals))),
+                end: end.map(|e| Box::new(self.rewrite_expr(*e, locals))),
             },
             ExprKind::Call {
                 callee,
@@ -1513,5 +1544,46 @@ fn main() -> Int {
         assert!(matches!(&callee.kind, ExprKind::Ident(s) if s == "m__pub_fn"));
         assert!(matches!(&args[0].kind, ExprKind::Ident(s) if s == "pub_fn"));
         assert!(!diags.has_errors());
+    }
+
+    #[test]
+    fn load_program_assigns_distinct_file_ids_to_modules() {
+        let dir = temp_dir("distinct_file_ids");
+        fs::write(dir.join("helper.mon"), "pub fn helper_fn() -> Int { 7 }\n").unwrap();
+        let main_path = dir.join("main.mon");
+        fs::write(
+            &main_path,
+            "import \"helper.mon\"\nfn main() -> Int { helper_fn() }\n",
+        )
+        .unwrap();
+
+        let (prog, diags) = load_program(&main_path);
+        assert!(!diags.has_errors(), "unexpected diags: {:?}", diags.items);
+
+        let helper_span = prog
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "helper_fn" => Some(f.span),
+                _ => None,
+            })
+            .expect("missing helper_fn");
+        let main_span = prog
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "main" => Some(f.span),
+                _ => None,
+            })
+            .expect("missing main");
+
+        assert_ne!(
+            helper_span.file_id, main_span.file_id,
+            "expected distinct file_id per module file"
+        );
+        assert_eq!(main_span.file_id, 0);
+        assert_eq!(helper_span.file_id, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

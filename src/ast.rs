@@ -269,11 +269,18 @@ pub struct Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum FStrPart {
+    Literal(String),
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
     Str(String),
+    FStr(Vec<FStrPart>),
     Unit,
     Ident(String),
     List(Vec<Expr>),
@@ -289,6 +296,15 @@ pub enum ExprKind {
     Index {
         base: Box<Expr>,
         index: Box<Expr>,
+    },
+    IndexMulti {
+        base: Box<Expr>,
+        indices: Vec<Expr>,
+    },
+    Slice {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
     },
     Call {
         callee: Box<Expr>,
