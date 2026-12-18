@@ -1141,6 +1141,13 @@ impl Checker {
     ) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Tuple { elems, .. } => {
+                let resolved = elems
+                    .iter()
+                    .map(|e| self.resolve_type_expr_with_visiting(e, visiting))
+                    .collect();
+                Type::Tuple(resolved)
+            }
             TypeExpr::Fn { params, ret, .. } => {
                 let resolved_params = params
                     .iter()
@@ -1851,6 +1858,7 @@ impl Checker {
         match &expr.kind {
             ExprKind::Ident(name) => self.lookup_var_scope_depth(name),
             ExprKind::Field { base, .. }
+            | ExprKind::TupleIndex { base, .. }
             | ExprKind::Index { base, .. }
             | ExprKind::IndexMulti { base, .. } => self.root_var_scope_depth(base),
             _ => None,
@@ -1931,6 +1939,38 @@ impl Checker {
                     val_ty
                 };
                 self.bind_var(name, final_ty.clone(), *mutable, *span);
+                self.record_node_type(*span, &final_ty);
+                (Type::Unit, StmtOutcome { diverges: false })
+            }
+
+            Stmt::LetPattern {
+                pattern,
+                ty,
+                value,
+                span,
+            } => {
+                let annot_ty = ty.as_ref().map(|te| {
+                    let t = self.resolve_type_expr(te);
+                    self.flush_bound_checks();
+                    t
+                });
+                let val_ty = self.check_expr(value, annot_ty.as_ref());
+                let final_ty = if let Some(ref at) = annot_ty {
+                    self.expect_type(
+                        &val_ty,
+                        at,
+                        value.span,
+                        "type mismatch in `let` destructuring",
+                    );
+                    if *at != Type::Unknown {
+                        at.clone()
+                    } else {
+                        val_ty
+                    }
+                } else {
+                    val_ty
+                };
+                self.check_bind_pattern(pattern, &final_ty);
                 self.record_node_type(*span, &final_ty);
                 (Type::Unit, StmtOutcome { diverges: false })
             }
@@ -2160,6 +2200,60 @@ impl Checker {
                 (Type::Unit, StmtOutcome { diverges: false })
             }
 
+            Stmt::ForPattern {
+                pattern,
+                iter,
+                body,
+                span,
+            } => {
+                let elem_ty = match iter {
+                    ForIter::Range { start, end, .. } => {
+                        let start_ty = self.check_expr(start, Some(&Type::Int));
+                        self.expect_type(
+                            &start_ty,
+                            &Type::Int,
+                            start.span,
+                            "range start must have type `Int`",
+                        );
+                        let end_ty = self.check_expr(end, Some(&Type::Int));
+                        self.expect_type(
+                            &end_ty,
+                            &Type::Int,
+                            end.span,
+                            "range end must have type `Int`",
+                        );
+                        Type::Int
+                    }
+                    ForIter::Expr(iter_expr) => {
+                        let it_ty = self.check_expr(iter_expr, None);
+                        match it_ty {
+                            Type::List(inner) => *inner,
+                            Type::Unknown => Type::Unknown,
+                            other => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "type-mismatch",
+                                    iter_expr.span,
+                                    format!(
+                                        "`for` requires a `List[T]` or integer range, found `{}`",
+                                        other.display_name()
+                                    ),
+                                ));
+                                Type::Unknown
+                            }
+                        }
+                    }
+                };
+                self.record_node_type(*span, &elem_ty);
+                self.push_scope();
+                self.check_bind_pattern(pattern, &elem_ty);
+                self.loop_depth += 1;
+                self.check_block_inner(body, None, false);
+                self.loop_depth -= 1;
+                self.pop_scope();
+                (Type::Unit, StmtOutcome { diverges: false })
+            }
+
             Stmt::Expr(expr) => self.check_expr_with_outcome(expr, expected, false),
         }
     }
@@ -2266,6 +2360,44 @@ impl Checker {
                 self.record_node_type(target.span, &field_ty);
                 field_ty
             }
+            ExprKind::TupleIndex { base, index } => {
+                let base_ty = self.check_assign_target(base, assign_span);
+                let elem_ty = match &base_ty {
+                    Type::Tuple(elems) => {
+                        if let Some(t) = elems.get(*index) {
+                            t.clone()
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-field",
+                                target.span,
+                                format!(
+                                    "tuple `{}` has no index `.{}`",
+                                    base_ty.display_name(),
+                                    index
+                                ),
+                            ));
+                            Type::Unknown
+                        }
+                    }
+                    Type::Unknown => Type::Unknown,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0204",
+                            "invalid-assign-target",
+                            target.span,
+                            format!(
+                                "cannot assign to tuple index `.{}` of type `{}`",
+                                index,
+                                other.display_name()
+                            ),
+                        ));
+                        Type::Unknown
+                    }
+                };
+                self.record_node_type(target.span, &elem_ty);
+                elem_ty
+            }
             ExprKind::Index { .. } | ExprKind::IndexMulti { .. } => {
                 self.check_expr(target, None);
                 self.diags.push(Diagnostic::error(
@@ -2312,7 +2444,7 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::Field { base, .. } => {
+            ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.verify_mutable_receiver(base, method);
             }
             _ => {
@@ -2641,6 +2773,81 @@ impl Checker {
         false
     }
 
+    fn is_fstr_printable(&mut self, ety: &Type, span: Span) -> bool {
+        if *ety == Type::Unknown || Self::is_fstr_primitive(ety) {
+            true
+        } else if matches!(ety, Type::Distinct(_)) {
+            let base = self.checked.resolve_base_type(ety);
+            Self::is_fstr_primitive(&base) || self.check_fstr_to_str(ety, span)
+        } else if let Type::Tuple(elems) = ety {
+            elems.iter().all(|el| self.is_fstr_printable(el, span))
+        } else {
+            self.check_fstr_to_str(ety, span)
+        }
+    }
+
+    fn check_bind_pattern(&mut self, pat: &BindPattern, ty: &Type) {
+        match pat {
+            BindPattern::Wildcard(span) => {
+                self.record_node_type(*span, ty);
+            }
+            BindPattern::Ident {
+                name,
+                mutable,
+                span,
+            } => {
+                self.bind_var(name, ty.clone(), *mutable, *span);
+                self.record_node_type(*span, ty);
+            }
+            BindPattern::Tuple { elems, span } => {
+                self.record_node_type(*span, ty);
+                match ty {
+                    Type::Tuple(elem_tys) => {
+                        if elems.len() != elem_tys.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E0204",
+                                "pattern-arity-mismatch",
+                                *span,
+                                format!(
+                                    "tuple pattern has {} element(s), but value has type `{}` with {} element(s)",
+                                    elems.len(),
+                                    ty.display_name(),
+                                    elem_tys.len()
+                                ),
+                            ));
+                            for p in elems {
+                                self.check_bind_pattern(p, &Type::Unknown);
+                            }
+                        } else {
+                            for (p, t) in elems.iter().zip(elem_tys.iter()) {
+                                self.check_bind_pattern(p, t);
+                            }
+                        }
+                    }
+                    Type::Unknown => {
+                        for p in elems {
+                            self.check_bind_pattern(p, &Type::Unknown);
+                        }
+                    }
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0204",
+                            "type-mismatch",
+                            *span,
+                            format!(
+                                "cannot destructure type `{}` as a tuple",
+                                other.display_name()
+                            ),
+                        ));
+                        for p in elems {
+                            self.check_bind_pattern(p, &Type::Unknown);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Expressions
     // -------------------------------------------------------------------------
@@ -2665,14 +2872,7 @@ impl Checker {
                 for part in parts {
                     if let FStrPart::Expr(e) = part {
                         let ety = self.check_expr(e, None);
-                        let is_printable = if ety == Type::Unknown || Self::is_fstr_primitive(&ety) {
-                            true
-                        } else if matches!(ety, Type::Distinct(_)) {
-                            let base = self.checked.resolve_base_type(&ety);
-                            Self::is_fstr_primitive(&base) || self.check_fstr_to_str(&ety, e.span)
-                        } else {
-                            self.check_fstr_to_str(&ety, e.span)
-                        };
+                        let is_printable = self.is_fstr_printable(&ety, e.span);
                         if !is_printable {
                             self.diags.push(
                                 Diagnostic::error(
@@ -2752,6 +2952,128 @@ impl Checker {
                 }
             }
 
+            ExprKind::Tuple(elems) => {
+                let expected_elems = match expected {
+                    Some(Type::Tuple(etys)) if etys.len() == elems.len() => Some(etys.as_slice()),
+                    _ => None,
+                };
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for (i, el) in elems.iter().enumerate() {
+                    let exp_el = expected_elems.and_then(|es| es.get(i));
+                    elem_tys.push(self.check_expr(el, exp_el));
+                }
+                Type::Tuple(elem_tys)
+            }
+
+            ExprKind::Map(entries) => {
+                let expected_kv = match expected {
+                    Some(Type::Map(k, v)) => Some((k.as_ref(), v.as_ref())),
+                    _ => None,
+                };
+                if entries.is_empty() {
+                    if let Some((ek, ev)) = expected_kv {
+                        Type::Map(Box::new(ek.clone()), Box::new(ev.clone()))
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0204",
+                                "cannot-infer-type",
+                                expr.span,
+                                "cannot infer type arguments for empty map literal `{:}`",
+                            )
+                            .with_hint(
+                                "annotate `let m: Map[K, V] = {:}` or use `Map.new[K, V]()`",
+                            ),
+                        );
+                        Type::Map(Box::new(Type::Unknown), Box::new(Type::Unknown))
+                    }
+                } else {
+                    let (exp_k, exp_v) = match expected_kv {
+                        Some((k, v)) => (Some(k), Some(v)),
+                        None => (None, None),
+                    };
+                    let first_k = self.check_expr(&entries[0].0, exp_k);
+                    let first_v = self.check_expr(&entries[0].1, exp_v);
+                    let k_target = if let Some(ek) = exp_k {
+                        self.expect_type(&first_k, ek, entries[0].0.span, "map key type mismatch");
+                        ek.clone()
+                    } else {
+                        first_k
+                    };
+                    let v_target = if let Some(ev) = exp_v {
+                        self.expect_type(&first_v, ev, entries[0].1.span, "map value type mismatch");
+                        ev.clone()
+                    } else {
+                        first_v
+                    };
+                    for (k, v) in &entries[1..] {
+                        let kt = self.check_expr(k, Some(&k_target));
+                        self.expect_type(
+                            &kt,
+                            &k_target,
+                            k.span,
+                            "all keys in a map literal must have the same type",
+                        );
+                        let vt = self.check_expr(v, Some(&v_target));
+                        self.expect_type(
+                            &vt,
+                            &v_target,
+                            v.span,
+                            "all values in a map literal must have the same type",
+                        );
+                    }
+                    Type::Map(Box::new(k_target), Box::new(v_target))
+                }
+            }
+
+            ExprKind::Set(elems) => {
+                let expected_inner = match expected {
+                    Some(Type::Set(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                if elems.is_empty() {
+                    if let Some(inner) = expected_inner {
+                        Type::Set(Box::new(inner.clone()))
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0204",
+                                "cannot-infer-type",
+                                expr.span,
+                                "cannot infer type argument for empty set literal `#{}`",
+                            )
+                            .with_hint(
+                                "annotate `let s: Set[T] = #{}` or use `Set.new[T]()`",
+                            ),
+                        );
+                        Type::Set(Box::new(Type::Unknown))
+                    }
+                } else {
+                    let first_ty = self.check_expr(&elems[0], expected_inner);
+                    let elem_target = if let Some(inner) = expected_inner {
+                        self.expect_type(
+                            &first_ty,
+                            inner,
+                            elems[0].span,
+                            "set element type mismatch",
+                        );
+                        inner.clone()
+                    } else {
+                        first_ty
+                    };
+                    for elem in &elems[1..] {
+                        let ety = self.check_expr(elem, Some(&elem_target));
+                        self.expect_type(
+                            &ety,
+                            &elem_target,
+                            elem.span,
+                            "all elements in a set literal must have the same type",
+                        );
+                    }
+                    Type::Set(Box::new(elem_target))
+                }
+            }
+
             ExprKind::StructLit {
                 name,
                 type_args,
@@ -2759,6 +3081,44 @@ impl Checker {
             } => self.check_struct_lit(name, type_args, fields, expr.span, expected),
 
             ExprKind::Field { base, name } => self.check_field_expr(base, name, expr.span, expected),
+
+            ExprKind::TupleIndex { base, index } => {
+                let base_ty = self.check_expr(base, None);
+                match &base_ty {
+                    Type::Tuple(elems) => {
+                        if let Some(t) = elems.get(*index) {
+                            t.clone()
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                "E0102",
+                                "unknown-field",
+                                expr.span,
+                                format!(
+                                    "tuple `{}` has no index `.{}` (arity is {})",
+                                    base_ty.display_name(),
+                                    index,
+                                    elems.len()
+                                ),
+                            ));
+                            Type::Unknown
+                        }
+                    }
+                    Type::Unknown => Type::Unknown,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0204",
+                            "type-mismatch",
+                            expr.span,
+                            format!(
+                                "cannot tuple-index `.{}` into type `{}`",
+                                index,
+                                other.display_name()
+                            ),
+                        ));
+                        Type::Unknown
+                    }
+                }
+            }
 
             ExprKind::Index { base, index } => {
                 let base_ty = self.check_expr(base, None);
@@ -2843,7 +3203,12 @@ impl Checker {
                 }
             }
 
-            ExprKind::Slice { base, start, end } => {
+            ExprKind::Slice {
+                base,
+                start,
+                end,
+                step,
+            } => {
                 let base_ty = self.check_expr(base, None);
                 if let Some(s) = start {
                     let sty = self.check_expr(s, Some(&Type::Int));
@@ -2863,60 +3228,90 @@ impl Checker {
                         "slice end index must have type `Int`",
                     );
                 }
+                if let Some(st) = step {
+                    let st_ty = self.check_expr(st, Some(&Type::Int));
+                    self.expect_type(
+                        &st_ty,
+                        &Type::Int,
+                        st.span,
+                        "slice step must have type `Int`",
+                    );
+                    if Self::eval_const_int(st) == Some(0) {
+                        self.diags.push(Diagnostic::error(
+                            "E0303",
+                            "zero-slice-step",
+                            st.span,
+                            "slice step cannot be zero",
+                        ));
+                    }
+                }
                 match &base_ty {
                     Type::Str => Type::Str,
                     Type::List(inner) => Type::List(inner.clone()),
                     Type::Unknown => Type::Unknown,
                     other => {
-                        let mut handled = None;
-                        if let Some(tname) = Self::impl_target_name(other) {
-                            if self
-                                .checked
-                                .trait_impls
-                                .contains(&(tname.clone(), "Slice".to_string()))
-                            {
-                                let key = (tname.clone(), "slice".to_string());
-                                if let Some(sig) = self.checked.methods.get(&key).cloned() {
-                                    let opt_int = Type::Option(Box::new(Type::Int));
-                                    if sig.self_mode == Some(SelfMode::Borrow)
-                                        && sig.params.len() == 2
-                                        && sig.params[0].1 == opt_int
-                                        && sig.params[1].1 == opt_int
-                                    {
-                                        let subst = self.build_method_subst(&key, other);
-                                        self.check_sig_effects(
-                                            &sig,
-                                            &subst,
-                                            expr.span,
-                                            in_error_handler,
-                                        );
-                                        self.record_method_target(expr.span, &tname, "slice");
-                                        handled = Some(Self::subst_type(&sig.ret, &subst));
-                                    } else {
-                                        self.diags.push(Diagnostic::error(
-                                            "E0204",
-                                            "trait-method-mismatch",
-                                            expr.span,
-                                            format!(
-                                                "`{}.slice` must have signature `fn slice(self, start: Option[Int], end: Option[Int]) -> ...`",
-                                                tname
-                                            ),
-                                        ));
-                                        handled = Some(Type::Unknown);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(ret) = handled {
-                            ret
-                        } else {
+                        if step.is_some() {
                             self.diags.push(Diagnostic::error(
                                 "E0204",
                                 "type-mismatch",
                                 expr.span,
-                                format!("cannot slice type `{}`", other.display_name()),
+                                format!(
+                                    "custom slice step is not supported on type `{}`",
+                                    other.display_name()
+                                ),
                             ));
                             Type::Unknown
+                        } else {
+                            let mut handled = None;
+                            if let Some(tname) = Self::impl_target_name(other) {
+                                if self
+                                    .checked
+                                    .trait_impls
+                                    .contains(&(tname.clone(), "Slice".to_string()))
+                                {
+                                    let key = (tname.clone(), "slice".to_string());
+                                    if let Some(sig) = self.checked.methods.get(&key).cloned() {
+                                        let opt_int = Type::Option(Box::new(Type::Int));
+                                        if sig.self_mode == Some(SelfMode::Borrow)
+                                            && sig.params.len() == 2
+                                            && sig.params[0].1 == opt_int
+                                            && sig.params[1].1 == opt_int
+                                        {
+                                            let subst = self.build_method_subst(&key, other);
+                                            self.check_sig_effects(
+                                                &sig,
+                                                &subst,
+                                                expr.span,
+                                                in_error_handler,
+                                            );
+                                            self.record_method_target(expr.span, &tname, "slice");
+                                            handled = Some(Self::subst_type(&sig.ret, &subst));
+                                        } else {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0204",
+                                                "trait-method-mismatch",
+                                                expr.span,
+                                                format!(
+                                                    "`{}.slice` must have signature `fn slice(self, start: Option[Int], end: Option[Int]) -> ...`",
+                                                    tname
+                                                ),
+                                            ));
+                                            handled = Some(Type::Unknown);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ret) = handled {
+                                ret
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0204",
+                                    "type-mismatch",
+                                    expr.span,
+                                    format!("cannot slice type `{}`", other.display_name()),
+                                ));
+                                Type::Unknown
+                            }
                         }
                     }
                 }
@@ -3011,6 +3406,24 @@ impl Checker {
                         "logical `not` requires `Bool`",
                     );
                     Type::Bool
+                }
+                UnaryOp::BitNot => {
+                    let inner_ty = self.check_expr(inner, expected);
+                    match inner_ty {
+                        Type::Int | Type::Int32 | Type::Byte | Type::Unknown => inner_ty,
+                        other => {
+                            self.diags.push(Diagnostic::error(
+                                "E0204",
+                                "type-mismatch",
+                                expr.span,
+                                format!(
+                                    "cannot apply bitwise `~` to `{}`",
+                                    other.display_name()
+                                ),
+                            ));
+                            Type::Unknown
+                        }
+                    }
                 }
             },
 
@@ -8166,6 +8579,61 @@ impl Checker {
         right: &Expr,
         span: Span,
     ) -> Type {
+        if matches!(op, BinOp::In | BinOp::NotIn) {
+            let op_name = if op == BinOp::In { "in" } else { "not in" };
+            let rty = self.check_expr(right, None);
+            let expected_elem = match &rty {
+                Type::List(inner) | Type::Set(inner) => Some(inner.as_ref()),
+                Type::Map(k, _) => Some(k.as_ref()),
+                Type::Str => Some(&Type::Str),
+                _ => None,
+            };
+            let lty = self.check_expr(left, expected_elem);
+            match &rty {
+                Type::List(inner) | Type::Set(inner) => {
+                    self.expect_type(
+                        &lty,
+                        inner,
+                        left.span,
+                        &format!("`{}` element type mismatch", op_name),
+                    );
+                }
+                Type::Map(k, _) => {
+                    self.expect_type(
+                        &lty,
+                        k,
+                        left.span,
+                        &format!("`{}` key type mismatch", op_name),
+                    );
+                }
+                Type::Str => {
+                    self.expect_type(
+                        &lty,
+                        &Type::Str,
+                        left.span,
+                        &format!("`{}` substring must have type `Str`", op_name),
+                    );
+                }
+                Type::Unknown => {}
+                other => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0204",
+                            "type-mismatch",
+                            right.span,
+                            format!(
+                                "cannot use `{}` on container of type `{}`",
+                                op_name,
+                                other.display_name()
+                            ),
+                        )
+                        .with_hint("`in` supports `List[T]`, `Map[K, V]`, `Set[T]`, and `Str`"),
+                    );
+                }
+            }
+            return Type::Bool;
+        }
+
         let lty = self.check_expr(left, None);
 
         if let Some((trait_name, method_name)) = match op {
@@ -8326,6 +8794,19 @@ impl Checker {
                 Type::Unknown
             }
 
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                if lty == Type::Unknown || rty == Type::Unknown {
+                    return Type::Unknown;
+                }
+                if lty == rty && matches!(lty, Type::Int | Type::Int32 | Type::Byte) {
+                    return lty;
+                }
+                self.emit_numeric_op_error(op, &lty, &rty, span);
+                Type::Unknown
+            }
+
+            BinOp::In | BinOp::NotIn => unreachable!(),
+
             BinOp::Eq | BinOp::Neq => {
                 if !self.types_compatible(&lty, &rty) {
                     let mut diag = Diagnostic::error(
@@ -8417,6 +8898,11 @@ impl Checker {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
             _ => "op",
         };
         let mut diag = Diagnostic::error(
@@ -8859,6 +9345,51 @@ impl Checker {
                     }
                 }
             }
+            Pattern::Tuple(subpats, span) => {
+                self.record_node_type(*span, scrut_ty);
+                match scrut_ty {
+                    Type::Tuple(elem_tys) => {
+                        if subpats.len() != elem_tys.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E0204",
+                                "pattern-arity-mismatch",
+                                *span,
+                                format!(
+                                    "tuple pattern has {} element(s), expected {}",
+                                    subpats.len(),
+                                    elem_tys.len()
+                                ),
+                            ));
+                            for sp in subpats {
+                                self.check_pattern(sp, &Type::Unknown);
+                            }
+                        } else {
+                            for (sp, et) in subpats.iter().zip(elem_tys.iter()) {
+                                self.check_pattern(sp, et);
+                            }
+                        }
+                    }
+                    Type::Unknown => {
+                        for sp in subpats {
+                            self.check_pattern(sp, &Type::Unknown);
+                        }
+                    }
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0204",
+                            "type-mismatch",
+                            *span,
+                            format!(
+                                "tuple pattern cannot match value of type `{}`",
+                                other.display_name()
+                            ),
+                        ));
+                        for sp in subpats {
+                            self.check_pattern(sp, &Type::Unknown);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9055,9 +9586,278 @@ impl Checker {
                 }
                 missing
             }
+            Type::Tuple(elem_tys) => {
+                let rows: Vec<Vec<&Pattern>> = patterns
+                    .iter()
+                    .filter_map(|p| match p {
+                        Pattern::Tuple(ps, _) if ps.len() == elem_tys.len() => {
+                            Some(ps.iter().collect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    vec![format!("({})", vec!["_"; elem_tys.len()].join(", "))]
+                } else {
+                    self.missing_tuple_cols(elem_tys, &rows)
+                        .into_iter()
+                        .take(16)
+                        .map(|cols| format!("({})", cols.join(", ")))
+                        .collect()
+                }
+            }
             Type::Unknown => Vec::new(),
             _ => vec!["_".to_string()],
         }
+    }
+
+    fn missing_tuple_cols(&self, col_tys: &[Type], rows: &[Vec<&Pattern>]) -> Vec<Vec<String>> {
+        if col_tys.is_empty() {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        }
+        if rows.is_empty() {
+            return vec![vec!["_".to_string(); col_tys.len()]];
+        }
+        let first_ty = &col_tys[0];
+        let rest_tys = &col_tys[1..];
+        let wildcard = Pattern::Wildcard(Span::default());
+        let mut out: Vec<Vec<String>> = Vec::new();
+
+        match first_ty {
+            Type::Bool => {
+                for b in [true, false] {
+                    let sub_rows: Vec<Vec<&Pattern>> = rows
+                        .iter()
+                        .filter_map(|r| match r[0] {
+                            Pattern::Bool(v, _) if *v == b => Some(r[1..].to_vec()),
+                            p if Self::is_catch_all(p) => Some(r[1..].to_vec()),
+                            _ => None,
+                        })
+                        .collect();
+                    for mut m in self.missing_tuple_cols(rest_tys, &sub_rows) {
+                        m.insert(0, if b { "true" } else { "false" }.to_string());
+                        out.push(m);
+                        if out.len() >= 16 {
+                            return out;
+                        }
+                    }
+                }
+            }
+            Type::Option(inner) => {
+                let some_rows: Vec<Vec<&Pattern>> = rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        Pattern::Variant {
+                            enum_name,
+                            variant_name,
+                            bindings,
+                            ..
+                        } if enum_name.as_deref().map_or(true, |en| en == "Option")
+                            && variant_name == "Some"
+                            && bindings.len() == 1 =>
+                        {
+                            let mut nr = Vec::with_capacity(r.len());
+                            nr.push(&bindings[0]);
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        p if Self::is_catch_all(p) => {
+                            let mut nr = Vec::with_capacity(r.len());
+                            nr.push(&wildcard);
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let mut some_tys = Vec::with_capacity(col_tys.len());
+                some_tys.push(inner.as_ref().clone());
+                some_tys.extend_from_slice(rest_tys);
+                for mut m in self.missing_tuple_cols(&some_tys, &some_rows) {
+                    let inner_s = m.remove(0);
+                    m.insert(0, format!("Option.Some({})", inner_s));
+                    out.push(m);
+                    if out.len() >= 16 {
+                        return out;
+                    }
+                }
+                let none_rows: Vec<Vec<&Pattern>> = rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        Pattern::Variant {
+                            enum_name,
+                            variant_name,
+                            ..
+                        } if enum_name.as_deref().map_or(true, |en| en == "Option")
+                            && variant_name == "None" =>
+                        {
+                            Some(r[1..].to_vec())
+                        }
+                        Pattern::Ident(n, _) if n == "None" => Some(r[1..].to_vec()),
+                        p if Self::is_catch_all(p) => Some(r[1..].to_vec()),
+                        _ => None,
+                    })
+                    .collect();
+                for mut m in self.missing_tuple_cols(rest_tys, &none_rows) {
+                    m.insert(0, "Option.None".to_string());
+                    out.push(m);
+                    if out.len() >= 16 {
+                        return out;
+                    }
+                }
+            }
+            Type::Result(ok, err) => {
+                for (vname, inner_ty) in [("Ok", ok.as_ref()), ("Err", err.as_ref())] {
+                    let sub_rows: Vec<Vec<&Pattern>> = rows
+                        .iter()
+                        .filter_map(|r| match r[0] {
+                            Pattern::Variant {
+                                enum_name,
+                                variant_name,
+                                bindings,
+                                ..
+                            } if enum_name.as_deref().map_or(true, |en| en == "Result")
+                                && variant_name == vname
+                                && bindings.len() == 1 =>
+                            {
+                                let mut nr = Vec::with_capacity(r.len());
+                                nr.push(&bindings[0]);
+                                nr.extend_from_slice(&r[1..]);
+                                Some(nr)
+                            }
+                            p if Self::is_catch_all(p) => {
+                                let mut nr = Vec::with_capacity(r.len());
+                                nr.push(&wildcard);
+                                nr.extend_from_slice(&r[1..]);
+                                Some(nr)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let mut sub_tys = Vec::with_capacity(col_tys.len());
+                    sub_tys.push(inner_ty.clone());
+                    sub_tys.extend_from_slice(rest_tys);
+                    for mut m in self.missing_tuple_cols(&sub_tys, &sub_rows) {
+                        let inner_s = m.remove(0);
+                        m.insert(0, format!("Result.{}({})", vname, inner_s));
+                        out.push(m);
+                        if out.len() >= 16 {
+                            return out;
+                        }
+                    }
+                }
+            }
+            Type::Tuple(sub_tys) => {
+                let k = sub_tys.len();
+                let sub_rows: Vec<Vec<&Pattern>> = rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        Pattern::Tuple(ps, _) if ps.len() == k => {
+                            let mut nr: Vec<&Pattern> = ps.iter().collect();
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        p if Self::is_catch_all(p) => {
+                            let mut nr = vec![&wildcard; k];
+                            nr.extend_from_slice(&r[1..]);
+                            Some(nr)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let mut flat_tys = sub_tys.clone();
+                flat_tys.extend_from_slice(rest_tys);
+                for mut m in self.missing_tuple_cols(&flat_tys, &sub_rows) {
+                    let tup_cols: Vec<String> = m.drain(..k).collect();
+                    m.insert(0, format!("({})", tup_cols.join(", ")));
+                    out.push(m);
+                    if out.len() >= 16 {
+                        return out;
+                    }
+                }
+            }
+            Type::Enum(ename) | Type::GenericEnum(ename, _) | Type::Error(ename) => {
+                let info = if matches!(first_ty, Type::Error(_)) {
+                    self.checked.errors.get(ename)
+                } else {
+                    self.checked.enums.get(ename)
+                };
+                if let Some(info) = info {
+                    let subst = match first_ty {
+                        Type::GenericEnum(_, args) => Self::build_subst(&info.type_params, args),
+                        _ => HashMap::new(),
+                    };
+                    for v in &info.variants {
+                        let k = v.fields.len();
+                        let sub_rows: Vec<Vec<&Pattern>> = rows
+                            .iter()
+                            .filter_map(|r| match r[0] {
+                                Pattern::Variant {
+                                    enum_name,
+                                    variant_name,
+                                    bindings,
+                                    ..
+                                } if enum_name.as_deref().map_or(true, |en| en == ename)
+                                    && variant_name == &v.name
+                                    && bindings.len() == k =>
+                                {
+                                    let mut nr: Vec<&Pattern> = bindings.iter().collect();
+                                    nr.extend_from_slice(&r[1..]);
+                                    Some(nr)
+                                }
+                                Pattern::Ident(n, _) if k == 0 && n == &v.name => {
+                                    Some(r[1..].to_vec())
+                                }
+                                p if Self::is_catch_all(p) => {
+                                    let mut nr = vec![&wildcard; k];
+                                    nr.extend_from_slice(&r[1..]);
+                                    Some(nr)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let mut sub_tys: Vec<Type> = v
+                            .fields
+                            .iter()
+                            .map(|(_, fty)| Self::subst_type(fty, &subst))
+                            .collect();
+                        sub_tys.extend_from_slice(rest_tys);
+                        for mut m in self.missing_tuple_cols(&sub_tys, &sub_rows) {
+                            if k == 0 {
+                                m.insert(0, format!("{}.{}", ename, v.name));
+                            } else {
+                                let v_cols: Vec<String> = m.drain(..k).collect();
+                                m.insert(0, format!("{}.{}({})", ename, v.name, v_cols.join(", ")));
+                            }
+                            out.push(m);
+                            if out.len() >= 16 {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+            Type::Unknown => {}
+            _ => {
+                let catch_rows: Vec<Vec<&Pattern>> = rows
+                    .iter()
+                    .filter(|r| Self::is_catch_all(r[0]))
+                    .map(|r| r[1..].to_vec())
+                    .collect();
+                for mut m in self.missing_tuple_cols(rest_tys, &catch_rows) {
+                    m.insert(0, "_".to_string());
+                    out.push(m);
+                    if out.len() >= 16 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     // -------------------------------------------------------------------------
@@ -9082,6 +9882,12 @@ impl Checker {
         match ty {
             Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
             Type::List(t) => Type::List(Box::new(Self::subst_type(t, subst))),
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| Self::subst_type(e, subst))
+                    .collect(),
+            ),
             Type::Set(t) => Type::Set(Box::new(Self::subst_type(t, subst))),
             Type::Option(t) => Type::Option(Box::new(Self::subst_type(t, subst))),
             Type::Task(t) => Type::Task(Box::new(Self::subst_type(t, subst))),
@@ -9115,6 +9921,7 @@ impl Checker {
             Type::List(t) | Type::Set(t) | Type::Option(t) | Type::Task(t) => {
                 Self::has_unresolved_type_param(t)
             }
+            Type::Tuple(elems) => elems.iter().any(Self::has_unresolved_type_param),
             Type::Map(k, v) | Type::Result(k, v) => {
                 Self::has_unresolved_type_param(k) || Self::has_unresolved_type_param(v)
             }
@@ -9142,6 +9949,11 @@ impl Checker {
             | (Type::Option(p), Type::Option(a))
             | (Type::Task(p), Type::Task(a)) => {
                 self.unify_type(p, a, subst);
+            }
+            (Type::Tuple(ps), Type::Tuple(as_)) if ps.len() == as_.len() => {
+                for (p, a) in ps.iter().zip(as_.iter()) {
+                    self.unify_type(p, a, subst);
+                }
             }
             (Type::Map(pk, pv), Type::Map(ak, av)) => {
                 self.unify_type(pk, ak, subst);
@@ -9264,6 +10076,9 @@ impl Checker {
             Type::List(t) | Type::Set(t) | Type::Option(t) => {
                 self.contains_task_type_inner(t, visited)
             }
+            Type::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.contains_task_type_inner(e, visited)),
             Type::Map(k, v) | Type::Result(k, v) => {
                 self.contains_task_type_inner(k, visited)
                     || self.contains_task_type_inner(v, visited)
@@ -9325,6 +10140,12 @@ impl Checker {
             | (Type::Set(a), Type::Set(b))
             | (Type::Option(a), Type::Option(b))
             | (Type::Task(a), Type::Task(b)) => self.types_compatible(a, b),
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| self.types_compatible(x, y))
+            }
             (Type::Map(ak, av), Type::Map(bk, bv)) => {
                 self.types_compatible(ak, bk) && self.types_compatible(av, bv)
             }

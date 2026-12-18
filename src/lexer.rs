@@ -138,7 +138,8 @@ impl<'a> Lexer<'a> {
                     tokens.push(tok);
                 }
                 b'0'..=b'9' => {
-                    let tok = self.lex_number(start_pos, start_line, start_col);
+                    let after_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
+                    let tok = self.lex_number(start_pos, start_line, start_col, after_dot);
                     tokens.push(tok);
                 }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -165,6 +166,16 @@ impl<'a> Lexer<'a> {
                     self.advance_ascii();
                     tokens.push(self.make_token(
                         TokenKind::RParen,
+                        start_pos,
+                        start_line,
+                        start_col,
+                    ));
+                }
+                b'#' if self.peek_byte_at(1) == Some(b'{') => {
+                    self.advance_ascii();
+                    self.advance_ascii();
+                    tokens.push(self.make_token(
+                        TokenKind::HashLBrace,
                         start_pos,
                         start_line,
                         start_col,
@@ -219,6 +230,33 @@ impl<'a> Lexer<'a> {
                     self.advance_ascii();
                     tokens.push(self.make_token(
                         TokenKind::Colon,
+                        start_pos,
+                        start_line,
+                        start_col,
+                    ));
+                }
+                b'&' => {
+                    self.advance_ascii();
+                    tokens.push(self.make_token(
+                        TokenKind::Amp,
+                        start_pos,
+                        start_line,
+                        start_col,
+                    ));
+                }
+                b'^' => {
+                    self.advance_ascii();
+                    tokens.push(self.make_token(
+                        TokenKind::Caret,
+                        start_pos,
+                        start_line,
+                        start_col,
+                    ));
+                }
+                b'~' => {
+                    self.advance_ascii();
+                    tokens.push(self.make_token(
+                        TokenKind::Tilde,
                         start_pos,
                         start_line,
                         start_col,
@@ -306,21 +344,31 @@ impl<'a> Lexer<'a> {
                 }
                 b'<' => {
                     self.advance_ascii();
-                    let kind = if self.peek_byte() == Some(b'=') {
-                        self.advance_ascii();
-                        TokenKind::LtEq
-                    } else {
-                        TokenKind::Lt
+                    let kind = match self.peek_byte() {
+                        Some(b'=') => {
+                            self.advance_ascii();
+                            TokenKind::LtEq
+                        }
+                        Some(b'<') => {
+                            self.advance_ascii();
+                            TokenKind::Shl
+                        }
+                        _ => TokenKind::Lt,
                     };
                     tokens.push(self.make_token(kind, start_pos, start_line, start_col));
                 }
                 b'>' => {
                     self.advance_ascii();
-                    let kind = if self.peek_byte() == Some(b'=') {
-                        self.advance_ascii();
-                        TokenKind::GtEq
-                    } else {
-                        TokenKind::Gt
+                    let kind = match self.peek_byte() {
+                        Some(b'=') => {
+                            self.advance_ascii();
+                            TokenKind::GtEq
+                        }
+                        Some(b'>') => {
+                            self.advance_ascii();
+                            TokenKind::Shr
+                        }
+                        _ => TokenKind::Gt,
                     };
                     tokens.push(self.make_token(kind, start_pos, start_line, start_col));
                 }
@@ -694,7 +742,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_number(&mut self, start_pos: usize, start_line: usize, start_col: usize) -> Token {
+    fn lex_number(
+        &mut self,
+        start_pos: usize,
+        start_line: usize,
+        start_col: usize,
+        after_dot: bool,
+    ) -> Token {
         let mut raw = String::new();
         while let Some(b) = self.peek_byte() {
             if b.is_ascii_digit() {
@@ -707,8 +761,9 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let is_float =
-            self.peek_byte() == Some(b'.') && self.peek_byte_at(1).is_some_and(|c| c.is_ascii_digit());
+        let is_float = !after_dot
+            && self.peek_byte() == Some(b'.')
+            && self.peek_byte_at(1).is_some_and(|c| c.is_ascii_digit());
 
         if is_float {
             self.advance_ascii(); // '.'
@@ -1093,5 +1148,28 @@ mod tests {
         let (_, d_unterm) = tokenize("f\"unclosed {x");
         assert!(d_unterm.has_errors());
         assert_eq!(d_unterm.items[0].code, "E0002");
+    }
+
+    #[test]
+    fn lex_wave1_tokens_and_nested_tuple_index() {
+        let k = kinds("t.0.1 #{} & ^ ~ << >>");
+        assert_eq!(
+            k,
+            vec![
+                TokenKind::Ident("t".into()),
+                TokenKind::Dot,
+                TokenKind::IntLit(0),
+                TokenKind::Dot,
+                TokenKind::IntLit(1),
+                TokenKind::HashLBrace,
+                TokenKind::RBrace,
+                TokenKind::Amp,
+                TokenKind::Caret,
+                TokenKind::Tilde,
+                TokenKind::Shl,
+                TokenKind::Shr,
+                TokenKind::Eof,
+            ]
+        );
     }
 }

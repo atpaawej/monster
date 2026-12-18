@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ast::{
-    BinOp, Block, CapOverride, Expr, ExprKind, FStrPart, FnDecl, ForIter, ImplDecl, Item, Pattern,
-    RefineTarget, Refinement, Stmt, TestDecl, TypeExpr, UnaryOp,
+    BinOp, BindPattern, Block, CapOverride, Expr, ExprKind, FStrPart, FnDecl, ForIter, ImplDecl,
+    Item, Pattern, RefineTarget, Refinement, Stmt, TestDecl, TypeExpr, UnaryOp,
 };
 use crate::span::Span;
 use crate::types::{
@@ -23,6 +23,7 @@ enum TypeKey {
     Enum(String),
     GenericEnum(String, Vec<Type>),
     Error(String),
+    Tuple(Vec<Type>),
     MapEntry(Type, Type),
     SetEntry(Type),
     Option(Type),
@@ -62,6 +63,7 @@ struct Codegen<'a> {
     has_tcp: bool,
 
     lists: BTreeMap<String, Type>,
+    tuples: BTreeMap<String, Vec<Type>>,
     maps: BTreeMap<String, (Type, Type)>,
     sets: BTreeMap<String, Type>,
     options: BTreeMap<String, Type>,
@@ -100,6 +102,7 @@ impl<'a> Codegen<'a> {
             has_process: false,
             has_tcp: false,
             lists: BTreeMap::new(),
+            tuples: BTreeMap::new(),
             maps: BTreeMap::new(),
             sets: BTreeMap::new(),
             options: BTreeMap::new(),
@@ -156,6 +159,9 @@ impl<'a> Codegen<'a> {
         let resolved = self.checked.resolve_base_type(ty);
         match resolved {
             Type::List(inner) => Type::List(Box::new(self.canonical_type(&inner))),
+            Type::Tuple(elems) => {
+                Type::Tuple(elems.into_iter().map(|e| self.canonical_type(&e)).collect())
+            }
             Type::Map(k, v) => Type::Map(
                 Box::new(self.canonical_type(&k)),
                 Box::new(self.canonical_type(&v)),
@@ -201,6 +207,12 @@ impl<'a> Codegen<'a> {
         match ty {
             Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
             Type::List(inner) => Type::List(Box::new(Self::subst_type_with(inner, subst))),
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| Self::subst_type_with(e, subst))
+                    .collect(),
+            ),
             Type::Map(k, v) => Type::Map(
                 Box::new(Self::subst_type_with(k, subst)),
                 Box::new(Self::subst_type_with(v, subst)),
@@ -241,6 +253,7 @@ impl<'a> Codegen<'a> {
             Type::List(a) | Type::Set(a) | Type::Option(a) | Type::Task(a) => {
                 Self::type_has_type_param(a)
             }
+            Type::Tuple(elems) => elems.iter().any(Self::type_has_type_param),
             Type::Map(k, v) | Type::Result(k, v) => {
                 Self::type_has_type_param(k) || Self::type_has_type_param(v)
             }
@@ -286,6 +299,10 @@ impl<'a> Codegen<'a> {
             }
             Type::Error(name) => format!("MnErr_{}", sanitize_ident(&name)),
             Type::List(inner) => format!("MnList_{}", self.c_type_id(&inner)),
+            Type::Tuple(elems) => {
+                let ids: Vec<String> = elems.iter().map(|e| self.c_type_id(e)).collect();
+                format!("MnTup_{}_{}", elems.len(), ids.join("_"))
+            }
             Type::Map(k, v) => format!("MnMap_{}_{}", self.c_type_id(&k), self.c_type_id(&v)),
             Type::Set(inner) => format!("MnSet_{}", self.c_type_id(&inner)),
             Type::Option(inner) => format!("MnOpt_{}", self.c_type_id(&inner)),
@@ -338,6 +355,10 @@ impl<'a> Codegen<'a> {
             }
             Type::Error(name) => format!("Err_{}", sanitize_ident(name)),
             Type::List(inner) => format!("L_{}", self.json_type_id(inner)),
+            Type::Tuple(elems) => {
+                let ids: Vec<String> = elems.iter().map(|e| self.json_type_id(e)).collect();
+                format!("Tup{}_{}", elems.len(), ids.join("_"))
+            }
             Type::Map(k, v) => format!("M_{}_{}", self.json_type_id(k), self.json_type_id(v)),
             Type::Set(inner) => format!("S_{}", self.json_type_id(inner)),
             Type::Option(inner) => format!("O_{}", self.json_type_id(inner)),
@@ -367,6 +388,7 @@ impl<'a> Codegen<'a> {
             | Type::GenericEnum(_, _)
             | Type::Error(_)
             | Type::List(_)
+            | Type::Tuple(_)
             | Type::Map(_, _)
             | Type::Set(_)
             | Type::Option(_)
@@ -494,9 +516,11 @@ impl<'a> Codegen<'a> {
             | Type::TcpListener
             | Type::Fn { .. }
             | Type::List(_)
+            | Type::Tuple(_)
             | Type::Map(_, _)
             | Type::Set(_) => true,
             Type::Option(inner) => self.type_needs_drop_rec(inner, visiting),
+            Type::Tuple(elems) => elems.iter().any(|e| self.type_needs_drop_rec(e, visiting)),
             Type::Result(ok, err) => {
                 self.type_needs_drop_rec(ok, visiting) || self.type_needs_drop_rec(err, visiting)
             }
@@ -529,6 +553,7 @@ impl<'a> Codegen<'a> {
                 | Type::TcpListener
                 | Type::Fn { .. }
                 | Type::List(_)
+                | Type::Tuple(_)
                 | Type::Map(_, _)
                 | Type::Set(_)
                 | Type::Option(_)
@@ -574,6 +599,13 @@ impl<'a> Codegen<'a> {
                 self.lists.insert(id.clone(), (**inner).clone());
                 self.options.insert(id, (**inner).clone());
                 self.register_type_rec(inner, seen);
+            }
+            Type::Tuple(elems) => {
+                let id = self.c_type_id(&canon);
+                self.tuples.insert(id, elems.clone());
+                for el in elems {
+                    self.register_type_rec(el, seen);
+                }
             }
             Type::Map(k, v) => {
                 let id = format!("{}_{}", self.c_type_id(k), self.c_type_id(v));
@@ -731,6 +763,12 @@ impl<'a> Codegen<'a> {
     fn resolve_type_expr_with(&self, te: &TypeExpr, subst: &HashMap<String, Type>) -> Type {
         match te {
             TypeExpr::Unit(_) => Type::Unit,
+            TypeExpr::Tuple { elems, .. } => Type::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.resolve_type_expr_with(e, subst))
+                    .collect(),
+            ),
             TypeExpr::Fn { params, ret, .. } => Type::Fn {
                 params: params
                     .iter()
@@ -815,7 +853,7 @@ impl<'a> Codegen<'a> {
         match target {
             TypeExpr::Named { name, .. } => Some(name.clone()),
             TypeExpr::Unit(_) => Some("Unit".to_string()),
-            TypeExpr::Fn { .. } => None,
+            TypeExpr::Fn { .. } | TypeExpr::Tuple { .. } => None,
         }
     }
 
@@ -1237,7 +1275,8 @@ impl<'a> Codegen<'a> {
     ) {
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Let { ty, value, span, .. } => {
+                Stmt::Let { ty, value, span, .. }
+                | Stmt::LetPattern { ty, value, span, .. } => {
                     if let Some(t) = self.checked.node_types.get(&(span.file_id, span.start, span.end)) {
                         let sub = Self::subst_type_with(t, subst);
                         self.register_type(&sub);
@@ -1267,7 +1306,7 @@ impl<'a> Codegen<'a> {
                 Stmt::Loop { body, .. } => {
                     self.scan_block_for_uses(body, subst, work_fns, work_methods);
                 }
-                Stmt::For { iter, body, .. } => {
+                Stmt::For { iter, body, .. } | Stmt::ForPattern { iter, body, .. } => {
                     match iter {
                         ForIter::Range { start, end, .. } => {
                             self.scan_expr_for_uses(start, subst, work_fns, work_methods);
@@ -1303,9 +1342,15 @@ impl<'a> Codegen<'a> {
             self.register_type(&sub);
         }
         match &expr.kind {
-            ExprKind::List(elems) => {
+            ExprKind::List(elems) | ExprKind::Tuple(elems) | ExprKind::Set(elems) => {
                 for e in elems {
                     self.scan_expr_for_uses(e, subst, work_fns, work_methods);
+                }
+            }
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    self.scan_expr_for_uses(k, subst, work_fns, work_methods);
+                    self.scan_expr_for_uses(v, subst, work_fns, work_methods);
                 }
             }
             ExprKind::StructLit {
@@ -1347,7 +1392,7 @@ impl<'a> Codegen<'a> {
                     self.scan_expr_for_uses(fe, subst, work_fns, work_methods);
                 }
             }
-            ExprKind::Field { base, .. } => {
+            ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.scan_expr_for_uses(base, subst, work_fns, work_methods);
             }
             ExprKind::Index { base, index } => {
@@ -1411,7 +1456,12 @@ impl<'a> Codegen<'a> {
                     self.scan_expr_for_uses(idx, subst, work_fns, work_methods);
                 }
             }
-            ExprKind::Slice { base, start, end } => {
+            ExprKind::Slice {
+                base,
+                start,
+                end,
+                step,
+            } => {
                 self.register_type(&Type::Option(Box::new(Type::Int)));
                 if let Some((tname, mname)) = self
                     .checked
@@ -1444,6 +1494,9 @@ impl<'a> Codegen<'a> {
                 }
                 if let Some(e) = end {
                     self.scan_expr_for_uses(e, subst, work_fns, work_methods);
+                }
+                if let Some(st) = step {
+                    self.scan_expr_for_uses(st, subst, work_fns, work_methods);
                 }
             }
             ExprKind::FStr(parts) => {
@@ -2100,11 +2153,70 @@ static inline MnStr mn_str_from_byte(uint8_t _b) {{
     return mn_str_new_copy(&_c, 1);
 }}
 
+static inline MnStr mn_str_slice_step(MnStr _s, bool _has_start, int64_t _start, bool _has_end, int64_t _end, int64_t _step) {{
+    if (_step == 0 || _s.len <= 0 || _s.data == NULL) {{
+        return mn_str_lit("", 0);
+    }}
+    int64_t _len = _s.len;
+    if (_step > 0) {{
+        if (!_has_start) {{
+            _start = 0;
+        }} else {{
+            if (_start < 0) _start += _len;
+            if (_start < 0) _start = 0;
+            if (_start > _len) _start = _len;
+        }}
+        if (!_has_end) {{
+            _end = _len;
+        }} else {{
+            if (_end < 0) _end += _len;
+            if (_end < 0) _end = 0;
+            if (_end > _len) _end = _len;
+        }}
+        if (_start >= _end) return mn_str_lit("", 0);
+        if (_step == 1) {{
+            return mn_str_new_copy(_s.data + _start, _end - _start);
+        }}
+        int64_t _n = ((_end - _start - 1) / _step) + 1;
+        char* _buf = NULL;
+        MnStr _r = _mn_str_alloc(_n, &_buf);
+        int64_t _k = 0;
+        for (int64_t _i = _start; _i < _end; _i += _step) {{
+            _buf[_k++] = _s.data[_i];
+        }}
+        return _r;
+    }} else {{
+        if (!_has_start) {{
+            _start = _len - 1;
+        }} else {{
+            if (_start < 0) _start += _len;
+            if (_start < 0) _start = -1;
+            if (_start >= _len) _start = _len - 1;
+        }}
+        if (!_has_end) {{
+            _end = -1;
+        }} else {{
+            if (_end < 0) _end += _len;
+            if (_end < 0) _end = -1;
+            if (_end >= _len) _end = _len - 1;
+        }}
+        if (_start <= _end) return mn_str_lit("", 0);
+        int64_t _n = 0;
+        for (int64_t _i = _start; _i > _end; _i += _step) {{
+            _n++;
+        }}
+        char* _buf = NULL;
+        MnStr _r = _mn_str_alloc(_n, &_buf);
+        int64_t _k = 0;
+        for (int64_t _i = _start; _i > _end; _i += _step) {{
+            _buf[_k++] = _s.data[_i];
+        }}
+        return _r;
+    }}
+}}
+
 static inline MnStr mn_str_slice(MnStr _s, int64_t _start, int64_t _end) {{
-    if (_start < 0) _start = 0;
-    if (_end > _s.len) _end = _s.len;
-    if (_end <= _start) return mn_str_lit("", 0);
-    return mn_str_new_copy(_s.data + _start, _end - _start);
+    return mn_str_slice_step(_s, true, _start, true, _end, 1);
 }}
 
 static inline MnStr mn_str_to_lower(MnStr _s) {{
@@ -2158,7 +2270,22 @@ static inline int64_t _mn_utf8_char_len(unsigned char _b) {{
 
 static inline MnOpt_MnStr mn_str_char_at(MnStr _s, int64_t _idx) {{
     MnOpt_MnStr _r = {{0}};
-    if (_idx < 0 || _s.len <= 0 || _s.data == NULL) {{
+    if (_s.len <= 0 || _s.data == NULL) {{
+        _r.is_some = false;
+        return _r;
+    }}
+    if (_idx < 0) {{
+        int64_t _nchars = 0;
+        int64_t _p = 0;
+        while (_p < _s.len) {{
+            int64_t _clen = _mn_utf8_char_len((unsigned char)_s.data[_p]);
+            if (_p + _clen > _s.len) _clen = _s.len - _p;
+            _p += _clen;
+            _nchars++;
+        }}
+        _idx += _nchars;
+    }}
+    if (_idx < 0) {{
         _r.is_some = false;
         return _r;
     }}
@@ -2619,6 +2746,9 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
         for id in self.fn_types.keys() {
             names.insert(id.clone());
         }
+        for id in self.tuples.keys() {
+            names.insert(id.clone());
+        }
         for id in self.generic_structs.keys() {
             names.insert(id.clone());
         }
@@ -2800,6 +2930,10 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 TypeKey::GenericStruct(name.clone(), args.clone()),
             );
         }
+        for (id, elems) in &self.tuples {
+            let canon_elems: Vec<Type> = elems.iter().map(|e| self.canonical_type(e)).collect();
+            all_keys.insert(format!("1_Tup_{}", id), TypeKey::Tuple(canon_elems));
+        }
         for (name, info) in &self.checked.enums {
             if info.type_params.is_empty() {
                 all_keys.insert(format!("2_E_{}", name), TypeKey::Enum(name.clone()));
@@ -2861,6 +2995,9 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
         match self.canonical_type(ty) {
             Type::Struct(n) => Some(TypeKey::Struct(n)),
             Type::GenericStruct(n, args) => Some(TypeKey::GenericStruct(n, args)),
+            Type::Tuple(elems) => Some(TypeKey::Tuple(
+                elems.into_iter().map(|e| self.canonical_type(&e)).collect(),
+            )),
             Type::Enum(n) => Some(TypeKey::Enum(n)),
             Type::GenericEnum(n, args) => Some(TypeKey::GenericEnum(n, args)),
             Type::Error(n) => Some(TypeKey::Error(n)),
@@ -2897,6 +3034,13 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
             TypeKey::GenericStruct(name, args) => {
                 for (_, fty) in self.struct_fields(&Type::GenericStruct(name.clone(), args.clone())) {
                     if let Some(dep) = self.type_to_dep_key(&fty) {
+                        deps.push(dep);
+                    }
+                }
+            }
+            TypeKey::Tuple(elems) => {
+                for ety in elems {
+                    if let Some(dep) = self.type_to_dep_key(ety) {
                         deps.push(dep);
                     }
                 }
@@ -2966,6 +3110,15 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 let sname = self.c_type_id(&ty);
                 let fields = self.struct_fields(&ty);
                 self.emit_struct_def_fields(&sname, &fields);
+            }
+            TypeKey::Tuple(elems) => {
+                let ty = Type::Tuple(elems.clone());
+                let tname = self.c_type_id(&ty);
+                let _ = writeln!(self.out, "struct {} {{", tname);
+                for (i, ety) in elems.iter().enumerate() {
+                    let _ = writeln!(self.out, "    {} _{};", self.c_type(ety), i);
+                }
+                let _ = writeln!(self.out, "}};\n");
             }
             TypeKey::Enum(name) => {
                 let sname = sanitize_ident(name);
@@ -3145,6 +3298,10 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                 Type::GenericStruct(name.clone(), args.clone()),
             );
         }
+        for (id, elems) in &self.tuples {
+            let canon_elems: Vec<Type> = elems.iter().map(|e| self.canonical_type(e)).collect();
+            all.insert(id.clone(), Type::Tuple(canon_elems));
+        }
         for (name, info) in &self.checked.enums {
             if info.type_params.is_empty() {
                 let t = Type::Enum(name.clone());
@@ -3316,6 +3473,14 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                     }
                 }
             }
+            Type::Tuple(elems) => {
+                for (i, ety) in elems.iter().enumerate() {
+                    if self.type_needs_drop(ety) {
+                        let rf = self.retain_expr(ety, &format!("_v._{i}"));
+                        let _ = writeln!(self.out, "    _v._{i} = {rf};");
+                    }
+                }
+            }
             Type::Enum(_) | Type::GenericEnum(_, _) => {
                 let sname = id.strip_prefix("MnE_").unwrap_or(id).to_string();
                 let variants = self.enum_variants(&canon, false);
@@ -3454,6 +3619,18 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                     let _ = writeln!(self.out, "    (void)_v;");
                 }
             }
+            Type::Tuple(elems) => {
+                let mut any = false;
+                for (i, ety) in elems.iter().enumerate() {
+                    if let Some(ds) = self.drop_stmt(ety, &format!("_v._{i}")) {
+                        let _ = writeln!(self.out, "    {ds}");
+                        any = true;
+                    }
+                }
+                if !any {
+                    let _ = writeln!(self.out, "    (void)_v;");
+                }
+            }
             Type::Enum(_) | Type::GenericEnum(_, _) => {
                 let sname = id.strip_prefix("MnE_").unwrap_or(id).to_string();
                 let variants = self.enum_variants(&canon, false);
@@ -3537,6 +3714,11 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                         queue.push(fty);
                     }
                 }
+                Type::Tuple(elems) => {
+                    for ety in elems {
+                        queue.push(ety.clone());
+                    }
+                }
                 Type::Enum(_) | Type::GenericEnum(_, _) => {
                     for v in self.enum_variants(&c, false) {
                         for (_, fty) in v.fields {
@@ -3604,6 +3786,17 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                     }
                     let _ = writeln!(self.out, "    return _h;");
                 }
+                Type::Tuple(elems) => {
+                    let _ = writeln!(self.out, "    uint64_t _h = 0x9e3779b97f4a7c15ULL;");
+                    for (i, ety) in elems.iter().enumerate() {
+                        let fid = self.c_type_id(ety);
+                        let _ = writeln!(
+                            self.out,
+                            "    _h ^= mn_hash_{fid}(_k._{i}) + 0x9e3779b97f4a7c15ULL + (_h << 6) + (_h >> 2);"
+                        );
+                    }
+                    let _ = writeln!(self.out, "    return _h;");
+                }
                 Type::Option(inner) => {
                     let iid = self.c_type_id(inner);
                     let _ = writeln!(
@@ -3642,6 +3835,16 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
                         let _ = writeln!(self.out, "    return true;");
                     }
                 }
+                Type::Tuple(elems) => {
+                    for (i, ety) in elems.iter().enumerate() {
+                        let fid = self.c_type_id(ety);
+                        let _ = writeln!(
+                            self.out,
+                            "    if (!mn_key_eq_{fid}(_a._{i}, _b._{i})) return false;"
+                        );
+                    }
+                    let _ = writeln!(self.out, "    return true;");
+                }
                 Type::Option(inner) => {
                     let iid = self.c_type_id(inner);
                     let _ = writeln!(
@@ -3666,7 +3869,7 @@ static inline void _mn_scope_cleanup(MnScope* _sc) {
             let opt_t = format!("MnOpt_{id}");
             let ret_push = self.retain_expr(&inner, "_v");
             let ret_get = self.retain_expr(&inner, "_l.data[_i]");
-            let ret_slice = self.retain_expr(&inner, "_l.data[_start + _i]");
+            let ret_slice = self.retain_expr(&inner, "_l.data[_i]");
             let drop_old = self.drop_stmt(&inner, "_l->data[_i]").unwrap_or_default();
 
             let _ = writeln!(
@@ -3707,6 +3910,7 @@ static inline void mn_list_{id}_push(MnList_{id}* _l, {ct} _v) {{
 }}
 
 static inline bool mn_list_{id}_set(MnList_{id}* _l, int64_t _i, {ct} _v) {{
+    if (_i < 0) _i += _l->len;
     if (_i < 0 || _i >= _l->len) {{
         return false;
     }}
@@ -3717,6 +3921,7 @@ static inline bool mn_list_{id}_set(MnList_{id}* _l, int64_t _i, {ct} _v) {{
 
 static inline {opt_t} mn_list_{id}_get(MnList_{id} _l, int64_t _i) {{
     {opt_t} _r = {{0}};
+    if (_i < 0) _i += _l.len;
     if (_i < 0 || _i >= _l.len) {{
         _r.is_some = false;
         return _r;
@@ -3730,20 +3935,70 @@ static inline int64_t mn_list_{id}_len(MnList_{id} _l) {{
     return _l.len;
 }}
 
-static inline MnList_{id} mn_list_{id}_slice(MnList_{id} _l, int64_t _start, int64_t _end) {{
+static inline MnList_{id} mn_list_{id}_slice_step(MnList_{id} _l, bool _has_start, int64_t _start, bool _has_end, int64_t _end, int64_t _step) {{
     MnList_{id} _out = {{ NULL, 0, 0 }};
-    if (_start < 0) _start = 0;
-    if (_end > _l.len) _end = _l.len;
-    if (_end <= _start) return _out;
-    int64_t _n = _end - _start;
-    _out.data = ({ct}*)malloc((size_t)_n * sizeof({ct}));
-    if (!_out.data) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
-    _out.len = _n;
-    _out.cap = _n;
-    for (int64_t _i = 0; _i < _n; _i++) {{
-        _out.data[_i] = {ret_slice};
+    if (_step == 0 || _l.len <= 0) return _out;
+    int64_t _len = _l.len;
+    if (_step > 0) {{
+        if (!_has_start) {{
+            _start = 0;
+        }} else {{
+            if (_start < 0) _start += _len;
+            if (_start < 0) _start = 0;
+            if (_start > _len) _start = _len;
+        }}
+        if (!_has_end) {{
+            _end = _len;
+        }} else {{
+            if (_end < 0) _end += _len;
+            if (_end < 0) _end = 0;
+            if (_end > _len) _end = _len;
+        }}
+        if (_start >= _end) return _out;
+        int64_t _n = ((_end - _start - 1) / _step) + 1;
+        _out.data = ({ct}*)malloc((size_t)_n * sizeof({ct}));
+        if (!_out.data) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        _out.len = _n;
+        _out.cap = _n;
+        int64_t _k = 0;
+        for (int64_t _i = _start; _i < _end; _i += _step) {{
+            _out.data[_k++] = {ret_slice};
+        }}
+        return _out;
+    }} else {{
+        if (!_has_start) {{
+            _start = _len - 1;
+        }} else {{
+            if (_start < 0) _start += _len;
+            if (_start < 0) _start = -1;
+            if (_start >= _len) _start = _len - 1;
+        }}
+        if (!_has_end) {{
+            _end = -1;
+        }} else {{
+            if (_end < 0) _end += _len;
+            if (_end < 0) _end = -1;
+            if (_end >= _len) _end = _len - 1;
+        }}
+        if (_start <= _end) return _out;
+        int64_t _n = 0;
+        for (int64_t _i = _start; _i > _end; _i += _step) {{
+            _n++;
+        }}
+        _out.data = ({ct}*)malloc((size_t)_n * sizeof({ct}));
+        if (!_out.data) {{ fprintf(stderr, "out of memory\n"); exit(1); }}
+        _out.len = _n;
+        _out.cap = _n;
+        int64_t _k = 0;
+        for (int64_t _i = _start; _i > _end; _i += _step) {{
+            _out.data[_k++] = {ret_slice};
+        }}
+        return _out;
     }}
-    return _out;
+}}
+
+static inline MnList_{id} mn_list_{id}_slice(MnList_{id} _l, int64_t _start, int64_t _end) {{
+    return mn_list_{id}_slice_step(_l, true, _start, true, _end, 1);
 }}
 "#
             );

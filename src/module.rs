@@ -703,6 +703,27 @@ impl<'a> ModuleRewriter<'a> {
                 ret: Box::new(self.rewrite_type_expr(*ret)),
                 span,
             },
+            TypeExpr::Tuple { elems, span } => TypeExpr::Tuple {
+                elems: elems
+                    .into_iter()
+                    .map(|e| self.rewrite_type_expr(e))
+                    .collect(),
+                span,
+            },
+        }
+    }
+
+    fn collect_bind_pattern_locals(pat: &BindPattern, locals: &mut HashSet<String>) {
+        match pat {
+            BindPattern::Wildcard(_) => {}
+            BindPattern::Ident { name, .. } => {
+                locals.insert(name.clone());
+            }
+            BindPattern::Tuple { elems, .. } => {
+                for e in elems {
+                    Self::collect_bind_pattern_locals(e, locals);
+                }
+            }
         }
     }
 
@@ -731,6 +752,22 @@ impl<'a> ModuleRewriter<'a> {
                 Stmt::Let {
                     name,
                     mutable,
+                    ty,
+                    value,
+                    span,
+                }
+            }
+            Stmt::LetPattern {
+                pattern,
+                ty,
+                value,
+                span,
+            } => {
+                let ty = ty.map(|t| self.rewrite_type_expr(t));
+                let value = self.rewrite_expr(value, locals);
+                Self::collect_bind_pattern_locals(&pattern, locals);
+                Stmt::LetPattern {
+                    pattern,
                     ty,
                     value,
                     span,
@@ -792,6 +829,34 @@ impl<'a> ModuleRewriter<'a> {
                     span,
                 }
             }
+            Stmt::ForPattern {
+                pattern,
+                iter,
+                body,
+                span,
+            } => {
+                let iter = match iter {
+                    ForIter::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => ForIter::Range {
+                        start: self.rewrite_expr(start, locals),
+                        end: self.rewrite_expr(end, locals),
+                        inclusive,
+                    },
+                    ForIter::Expr(e) => ForIter::Expr(self.rewrite_expr(e, locals)),
+                };
+                let mut body_locals = locals.clone();
+                Self::collect_bind_pattern_locals(&pattern, &mut body_locals);
+                let body = self.rewrite_block(body, &mut body_locals);
+                Stmt::ForPattern {
+                    pattern,
+                    iter,
+                    body,
+                    span,
+                }
+            }
             Stmt::Expr(e) => Stmt::Expr(self.rewrite_expr(e, locals)),
         }
     }
@@ -819,6 +884,24 @@ impl<'a> ModuleRewriter<'a> {
                 ExprKind::Ident(self.resolve_symbol_name(&name, span, locals))
             }
             ExprKind::List(elems) => ExprKind::List(
+                elems
+                    .into_iter()
+                    .map(|e| self.rewrite_expr(e, locals))
+                    .collect(),
+            ),
+            ExprKind::Tuple(elems) => ExprKind::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| self.rewrite_expr(e, locals))
+                    .collect(),
+            ),
+            ExprKind::Map(entries) => ExprKind::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (self.rewrite_expr(k, locals), self.rewrite_expr(v, locals)))
+                    .collect(),
+            ),
+            ExprKind::Set(elems) => ExprKind::Set(
                 elems
                     .into_iter()
                     .map(|e| self.rewrite_expr(e, locals))
@@ -861,6 +944,10 @@ impl<'a> ModuleRewriter<'a> {
                     name,
                 }
             }
+            ExprKind::TupleIndex { base, index } => ExprKind::TupleIndex {
+                base: Box::new(self.rewrite_expr(*base, locals)),
+                index,
+            },
             ExprKind::Index { base, index } => ExprKind::Index {
                 base: Box::new(self.rewrite_expr(*base, locals)),
                 index: Box::new(self.rewrite_expr(*index, locals)),
@@ -872,10 +959,16 @@ impl<'a> ModuleRewriter<'a> {
                     .map(|i| self.rewrite_expr(i, locals))
                     .collect(),
             },
-            ExprKind::Slice { base, start, end } => ExprKind::Slice {
+            ExprKind::Slice {
+                base,
+                start,
+                end,
+                step,
+            } => ExprKind::Slice {
                 base: Box::new(self.rewrite_expr(*base, locals)),
                 start: start.map(|s| Box::new(self.rewrite_expr(*s, locals))),
                 end: end.map(|e| Box::new(self.rewrite_expr(*e, locals))),
+                step: step.map(|st| Box::new(self.rewrite_expr(*st, locals))),
             },
             ExprKind::Call {
                 callee,
@@ -1036,6 +1129,13 @@ impl<'a> ModuleRewriter<'a> {
                     span,
                 }
             }
+            Pattern::Tuple(elems, span) => Pattern::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| self.rewrite_pattern(e, arm_locals))
+                    .collect(),
+                span,
+            ),
         }
     }
 }

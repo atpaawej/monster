@@ -973,8 +973,63 @@ impl<'a> Parser<'a> {
             let start = self.current_span();
             self.advance();
             self.skip_newlines();
-            let end = self.expect(TokenKind::RParen, "expected `)` in unit type `()`")?;
-            return Ok(TypeExpr::Unit(start.merge(end)));
+            if self.check(TokenKind::RParen) {
+                let end = self.current_span();
+                self.advance();
+                return Ok(TypeExpr::Unit(start.merge(end)));
+            }
+            let first = self.parse_type()?;
+            self.skip_newlines();
+            if self.check(TokenKind::RParen) {
+                self.advance();
+                return Ok(first);
+            }
+            if !self.check(TokenKind::Comma) {
+                self.error_here(
+                    "E0101",
+                    "unexpected-token",
+                    "expected `,` or `)` in tuple type",
+                );
+                return Err(());
+            }
+            self.advance(); // ','
+            let mut elems = vec![first];
+            loop {
+                self.skip_newlines();
+                if self.check(TokenKind::RParen) {
+                    let end = self.current_span();
+                    self.advance();
+                    if elems.len() < 2 {
+                        self.diags.push(Diagnostic::error(
+                            "E0101",
+                            "invalid-tuple-type",
+                            start.merge(end),
+                            "tuple type must have at least 2 elements",
+                        ));
+                        return Err(());
+                    }
+                    return Ok(TypeExpr::Tuple {
+                        elems,
+                        span: start.merge(end),
+                    });
+                }
+                if self.is_eof() {
+                    self.error_here("E0101", "unclosed-paren", "expected `)` in tuple type");
+                    return Err(());
+                }
+                elems.push(self.parse_type()?);
+                self.skip_newlines();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else if !self.check(TokenKind::RParen) {
+                    self.error_here(
+                        "E0101",
+                        "unexpected-token",
+                        "expected `,` or `)` in tuple type",
+                    );
+                    return Err(());
+                }
+            }
         }
 
         if self.check(TokenKind::Fn) {
@@ -1182,6 +1237,25 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
+        if self.check(TokenKind::LParen) {
+            let pattern = self.parse_bind_pattern(true, mutable)?;
+            let ty = if self.check(TokenKind::Colon) {
+                self.advance();
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::Eq, "expected `=` in `let` binding")?;
+            self.skip_newlines();
+            let value = self.parse_expr()?;
+            let span = start.merge(value.span);
+            return Ok(Stmt::LetPattern {
+                pattern,
+                ty,
+                value,
+                span,
+            });
+        }
         let (name, _) = self.expect_ident("variable name")?;
         let ty = if self.check(TokenKind::Colon) {
             self.advance();
@@ -1200,6 +1274,86 @@ impl<'a> Parser<'a> {
             value,
             span,
         })
+    }
+
+    fn parse_bind_pattern(&mut self, allow_mut: bool, default_mut: bool) -> Result<BindPattern, ()> {
+        if self.check(TokenKind::LParen) {
+            let start = self.current_span();
+            self.advance();
+            let mut elems = Vec::new();
+            loop {
+                self.skip_newlines();
+                if self.check(TokenKind::RParen) {
+                    let end = self.current_span();
+                    self.advance();
+                    let span = start.merge(end);
+                    if elems.len() < 2 {
+                        self.diags.push(Diagnostic::error(
+                            "E0101",
+                            "invalid-tuple-pattern",
+                            span,
+                            "tuple destructuring pattern must have at least 2 elements",
+                        ));
+                        return Err(());
+                    }
+                    return Ok(BindPattern::Tuple { elems, span });
+                }
+                if self.is_eof() {
+                    self.error_here(
+                        "E0101",
+                        "unclosed-paren",
+                        "expected `)` in destructuring pattern",
+                    );
+                    return Err(());
+                }
+                elems.push(self.parse_bind_pattern(allow_mut, default_mut)?);
+                self.skip_newlines();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else if !self.check(TokenKind::RParen) {
+                    self.error_here(
+                        "E0101",
+                        "unexpected-token",
+                        "expected `,` or `)` in destructuring pattern",
+                    );
+                    return Err(());
+                }
+            }
+        }
+        let mut is_mut = default_mut;
+        if self.check(TokenKind::Mut) {
+            let mspan = self.current_span();
+            self.advance();
+            if !allow_mut {
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    "invalid-pattern",
+                    mspan,
+                    "`mut` is not allowed in `for` loop bindings",
+                ));
+                return Err(());
+            }
+            is_mut = true;
+        }
+        let (name, span) = self.expect_ident("binding name")?;
+        if name == "_" {
+            if is_mut && !default_mut {
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    "invalid-pattern",
+                    span,
+                    "wildcard `_` cannot be `mut`",
+                ));
+                return Err(());
+            }
+            Ok(BindPattern::Wildcard(span))
+        } else {
+            Ok(BindPattern::Ident {
+                name,
+                mutable: is_mut,
+                span,
+            })
+        }
     }
 
     fn parse_return_stmt(&mut self) -> Result<Stmt, ()> {
@@ -1246,7 +1400,17 @@ impl<'a> Parser<'a> {
 
     fn parse_for_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(TokenKind::For, "expected `for`")?;
-        let (var, _) = self.expect_ident("loop variable name")?;
+        let pattern_opt = if self.check(TokenKind::LParen) {
+            Some(self.parse_bind_pattern(false, false)?)
+        } else {
+            None
+        };
+        let var = if pattern_opt.is_none() {
+            let (v, _) = self.expect_ident("loop variable name")?;
+            v
+        } else {
+            String::new()
+        };
         self.expect(TokenKind::In, "expected `in` after loop variable")?;
         let first = self.parse_expr_no_struct_lit()?;
         let iter = if self.check(TokenKind::DotDot) || self.check(TokenKind::DotDotEq) {
@@ -1263,7 +1427,21 @@ impl<'a> Parser<'a> {
         };
         let body = self.parse_block()?;
         let span = start.merge(body.span);
-        Ok(Stmt::For { var, iter, body, span })
+        if let Some(pattern) = pattern_opt {
+            Ok(Stmt::ForPattern {
+                pattern,
+                iter,
+                body,
+                span,
+            })
+        } else {
+            Ok(Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            })
+        }
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ()> {
@@ -1512,6 +1690,64 @@ impl<'a> Parser<'a> {
                     Ok(Pattern::Ident(name, start))
                 }
             }
+            TokenKind::LParen => {
+                let start = self.current_span();
+                self.advance();
+                self.skip_newlines();
+                if self.check(TokenKind::RParen) {
+                    self.error_here(
+                        "E0101",
+                        "invalid-pattern",
+                        "empty tuple pattern `()` is not supported",
+                    );
+                    return Err(());
+                }
+                let first = self.parse_pattern()?;
+                self.skip_newlines();
+                if self.check(TokenKind::RParen) {
+                    self.advance();
+                    return Ok(first);
+                }
+                if !self.check(TokenKind::Comma) {
+                    self.error_here("E0101", "unexpected-token", "expected `,` or `)` in pattern");
+                    return Err(());
+                }
+                self.advance();
+                let mut elems = vec![first];
+                loop {
+                    self.skip_newlines();
+                    if self.check(TokenKind::RParen) {
+                        let end = self.current_span();
+                        self.advance();
+                        if elems.len() < 2 {
+                            self.diags.push(Diagnostic::error(
+                                "E0101",
+                                "invalid-tuple-pattern",
+                                start.merge(end),
+                                "tuple pattern must have at least 2 elements",
+                            ));
+                            return Err(());
+                        }
+                        return Ok(Pattern::Tuple(elems, start.merge(end)));
+                    }
+                    if self.is_eof() {
+                        self.error_here("E0101", "unclosed-paren", "expected `)` in pattern");
+                        return Err(());
+                    }
+                    elems.push(self.parse_pattern()?);
+                    self.skip_newlines();
+                    if self.check(TokenKind::Comma) {
+                        self.advance();
+                    } else if !self.check(TokenKind::RParen) {
+                        self.error_here(
+                            "E0101",
+                            "unexpected-token",
+                            "expected `,` or `)` in pattern",
+                        );
+                        return Err(());
+                    }
+                }
+            }
             _ => {
                 self.error_here("E0101", "invalid-pattern", "expected match pattern");
                 Err(())
@@ -1620,16 +1856,135 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    fn peek_next_non_newline_is(&self, offset: usize, kind: TokenKind) -> bool {
+        let mut idx = self.pos + offset;
+        while let Some(tok) = self.tokens.get(idx) {
+            if tok.kind != TokenKind::Newline {
+                return tok.kind == kind;
+            }
+            idx += 1;
+        }
+        false
+    }
+
     fn parse_cmp(&mut self) -> Result<Expr, ()> {
+        let mut left = self.parse_bit_or()?;
+        loop {
+            let op = match self.current_kind() {
+                TokenKind::EqEq => {
+                    self.advance();
+                    BinOp::Eq
+                }
+                TokenKind::BangEq => {
+                    self.advance();
+                    BinOp::Neq
+                }
+                TokenKind::Lt => {
+                    self.advance();
+                    BinOp::Lt
+                }
+                TokenKind::LtEq => {
+                    self.advance();
+                    BinOp::Lte
+                }
+                TokenKind::Gt => {
+                    self.advance();
+                    BinOp::Gt
+                }
+                TokenKind::GtEq => {
+                    self.advance();
+                    BinOp::Gte
+                }
+                TokenKind::In => {
+                    self.advance();
+                    BinOp::In
+                }
+                TokenKind::Not if self.peek_next_non_newline_is(1, TokenKind::In) => {
+                    self.advance(); // 'not'
+                    self.skip_newlines();
+                    self.advance(); // 'in'
+                    BinOp::NotIn
+                }
+                _ => break,
+            };
+            self.skip_newlines();
+            let right = self.parse_bit_or()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<Expr, ()> {
+        let mut left = self.parse_bit_xor()?;
+        while self.check(TokenKind::Pipe) {
+            self.advance();
+            self.skip_newlines();
+            let right = self.parse_bit_xor()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitOr,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<Expr, ()> {
+        let mut left = self.parse_bit_and()?;
+        while self.check(TokenKind::Caret) {
+            self.advance();
+            self.skip_newlines();
+            let right = self.parse_bit_and()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitXor,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<Expr, ()> {
+        let mut left = self.parse_shift()?;
+        while self.check(TokenKind::Amp) {
+            self.advance();
+            self.skip_newlines();
+            let right = self.parse_shift()?;
+            let span = left.span.merge(right.span);
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::BitAnd,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, ()> {
         let mut left = self.parse_add()?;
         loop {
             let op = match self.current_kind() {
-                TokenKind::EqEq => BinOp::Eq,
-                TokenKind::BangEq => BinOp::Neq,
-                TokenKind::Lt => BinOp::Lt,
-                TokenKind::LtEq => BinOp::Lte,
-                TokenKind::Gt => BinOp::Gt,
-                TokenKind::GtEq => BinOp::Gte,
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
                 _ => break,
             };
             self.advance();
@@ -1725,6 +2080,19 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::Tilde => {
+                let start = self.current_span();
+                self.advance();
+                let operand = self.parse_unary()?;
+                let span = start.merge(operand.span);
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::BitNot,
+                        expr: Box::new(operand),
+                    },
+                    span,
+                })
+            }
             _ => self.parse_postfix(),
         }
     }
@@ -1744,15 +2112,37 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let (name, fspan) = self.expect_ident("field or method name")?;
-                    let span = expr.span.merge(fspan);
-                    expr = Expr {
-                        kind: ExprKind::Field {
-                            base: Box::new(expr),
-                            name,
-                        },
-                        span,
-                    };
+                    if let TokenKind::IntLit(idx) = *self.current_kind() {
+                        let fspan = self.current_span();
+                        self.advance();
+                        let span = expr.span.merge(fspan);
+                        if idx < 0 {
+                            self.diags.push(Diagnostic::error(
+                                "E0101",
+                                "invalid-tuple-index",
+                                fspan,
+                                "tuple index must be non-negative",
+                            ));
+                            return Err(());
+                        }
+                        expr = Expr {
+                            kind: ExprKind::TupleIndex {
+                                base: Box::new(expr),
+                                index: idx as usize,
+                            },
+                            span,
+                        };
+                    } else {
+                        let (name, fspan) = self.expect_ident("field or method name")?;
+                        let span = expr.span.merge(fspan);
+                        expr = Expr {
+                            kind: ExprKind::Field {
+                                base: Box::new(expr),
+                                name,
+                            },
+                            span,
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     if matches!(self.peek_after_matching_bracket(), Some(TokenKind::LParen)) {
@@ -1771,7 +2161,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                         self.skip_newlines();
                         if self.check(TokenKind::Colon) {
-                            let end = self.parse_slice_end()?;
+                            let (end, step) = self.parse_slice_tail()?;
                             let end_span =
                                 self.expect(TokenKind::RBracket, "expected `]` after slice")?;
                             let span = expr.span.merge(end_span);
@@ -1780,6 +2170,7 @@ impl<'a> Parser<'a> {
                                     base: Box::new(expr),
                                     start: None,
                                     end,
+                                    step,
                                 },
                                 span,
                             };
@@ -1787,7 +2178,7 @@ impl<'a> Parser<'a> {
                             let e0 = self.parse_expr_with_struct_lit(true)?;
                             self.skip_newlines();
                             if self.check(TokenKind::Colon) {
-                                let end = self.parse_slice_end()?;
+                                let (end, step) = self.parse_slice_tail()?;
                                 let end_span =
                                     self.expect(TokenKind::RBracket, "expected `]` after slice")?;
                                 let span = expr.span.merge(end_span);
@@ -1796,6 +2187,7 @@ impl<'a> Parser<'a> {
                                         base: Box::new(expr),
                                         start: Some(Box::new(e0)),
                                         end,
+                                        step,
                                     },
                                     span,
                                 };
@@ -1852,16 +2244,30 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_slice_end(&mut self) -> Result<Option<Box<Expr>>, ()> {
+    fn parse_slice_tail(&mut self) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>), ()> {
         self.advance(); // ':'
         self.skip_newlines();
-        if self.check(TokenKind::RBracket) {
-            Ok(None)
+        let end = if self.check(TokenKind::RBracket) || self.check(TokenKind::Colon) {
+            None
         } else {
             let e = self.parse_expr_with_struct_lit(true)?;
             self.skip_newlines();
-            Ok(Some(Box::new(e)))
-        }
+            Some(Box::new(e))
+        };
+        let step = if self.check(TokenKind::Colon) {
+            self.advance(); // second ':'
+            self.skip_newlines();
+            if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                let s = self.parse_expr_with_struct_lit(true)?;
+                self.skip_newlines();
+                Some(Box::new(s))
+            }
+        } else {
+            None
+        };
+        Ok((end, step))
     }
 
     fn parse_fstr_lit(&mut self, raw: &str, span: Span) -> Result<Expr, ()> {
@@ -2141,11 +2547,56 @@ impl<'a> Parser<'a> {
                         span: start.merge(end),
                     });
                 }
-                let mut inner = self.parse_expr_with_struct_lit(true)?;
+                let mut first = self.parse_expr_with_struct_lit(true)?;
                 self.skip_newlines();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                    let mut elems = vec![first];
+                    loop {
+                        self.skip_newlines();
+                        if self.check(TokenKind::RParen) {
+                            let end = self.current_span();
+                            self.advance();
+                            let span = start.merge(end);
+                            if elems.len() < 2 {
+                                self.diags.push(Diagnostic::error(
+                                    "E0101",
+                                    "invalid-tuple",
+                                    span,
+                                    "tuple literal must have at least 2 elements",
+                                ));
+                                return Err(());
+                            }
+                            return Ok(Expr {
+                                kind: ExprKind::Tuple(elems),
+                                span,
+                            });
+                        }
+                        if self.is_eof() {
+                            self.error_here(
+                                "E0101",
+                                "unclosed-paren",
+                                "expected `)` in tuple literal",
+                            );
+                            return Err(());
+                        }
+                        elems.push(self.parse_expr_with_struct_lit(true)?);
+                        self.skip_newlines();
+                        if self.check(TokenKind::Comma) {
+                            self.advance();
+                        } else if !self.check(TokenKind::RParen) {
+                            self.error_here(
+                                "E0101",
+                                "unexpected-token",
+                                "expected `,` or `)` in tuple literal",
+                            );
+                            return Err(());
+                        }
+                    }
+                }
                 let end = self.expect(TokenKind::RParen, "expected `)`")?;
-                inner.span = start.merge(end);
-                Ok(inner)
+                first.span = start.merge(end);
+                Ok(first)
             }
             TokenKind::LBracket => {
                 let start = self.current_span();
@@ -2179,6 +2630,8 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::HashLBrace => self.parse_set_lit(),
+            TokenKind::LBrace if self.is_map_literal_ahead() => self.parse_map_lit(),
             TokenKind::LBrace if !self.no_struct_lit => {
                 let blk = self.parse_block()?;
                 let span = blk.span;
@@ -2319,6 +2772,123 @@ impl<'a> Parser<'a> {
             self.consume_member_sep("struct literal")?;
         }
     }
+
+    fn is_map_literal_ahead(&mut self) -> bool {
+        if !self.check(TokenKind::LBrace) {
+            return false;
+        }
+        let saved_pos = self.pos;
+        let saved_diags_len = self.diags.items.len();
+        let saved_no_struct = self.no_struct_lit;
+
+        self.advance(); // '{'
+        self.skip_newlines();
+        let is_map = if self.check(TokenKind::Colon) {
+            true
+        } else if matches!(
+            self.current_kind(),
+            TokenKind::RBrace
+                | TokenKind::Let
+                | TokenKind::Return
+                | TokenKind::Fail
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::While
+                | TokenKind::Loop
+                | TokenKind::For
+                | TokenKind::Eof
+        ) {
+            false
+        } else {
+            let ok = self.parse_expr_with_struct_lit(true).is_ok();
+            self.skip_newlines();
+            ok && self.check(TokenKind::Colon)
+        };
+
+        self.pos = saved_pos;
+        self.diags.items.truncate(saved_diags_len);
+        self.no_struct_lit = saved_no_struct;
+        is_map
+    }
+
+    fn parse_map_lit(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrace, "expected `{`")?;
+        self.skip_newlines();
+        if self.check(TokenKind::Colon) {
+            self.advance();
+            self.skip_newlines();
+            let end = self.expect(TokenKind::RBrace, "expected `}` after `{:`")?;
+            return Ok(Expr {
+                kind: ExprKind::Map(Vec::new()),
+                span: start.merge(end),
+            });
+        }
+        let mut entries = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.check(TokenKind::RBrace) {
+                let end = self.current_span();
+                self.advance();
+                return Ok(Expr {
+                    kind: ExprKind::Map(entries),
+                    span: start.merge(end),
+                });
+            }
+            if self.is_eof() {
+                self.error_here("E0101", "unclosed-brace", "expected `}` in map literal");
+                return Err(());
+            }
+            let key = self.parse_expr_with_struct_lit(true)?;
+            self.skip_newlines();
+            self.expect(TokenKind::Colon, "expected `:` after map key")?;
+            self.skip_newlines();
+            let val = self.parse_expr_with_struct_lit(true)?;
+            entries.push((key, val));
+            self.skip_newlines();
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else if !self.check(TokenKind::RBrace) {
+                self.error_here(
+                    "E0101",
+                    "unexpected-token",
+                    "expected `,` or `}` in map literal",
+                );
+                return Err(());
+            }
+        }
+    }
+
+    fn parse_set_lit(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::HashLBrace, "expected `#{`")?;
+        let mut elems = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.check(TokenKind::RBrace) {
+                let end = self.current_span();
+                self.advance();
+                return Ok(Expr {
+                    kind: ExprKind::Set(elems),
+                    span: start.merge(end),
+                });
+            }
+            if self.is_eof() {
+                self.error_here("E0101", "unclosed-brace", "expected `}` in set literal");
+                return Err(());
+            }
+            elems.push(self.parse_expr_with_struct_lit(true)?);
+            self.skip_newlines();
+            if self.check(TokenKind::Comma) {
+                self.advance();
+            } else if !self.check(TokenKind::RBrace) {
+                self.error_here(
+                    "E0101",
+                    "unexpected-token",
+                    "expected `,` or `}` in set literal",
+                );
+                return Err(());
+            }
+        }
+    }
 }
 
 fn refinement_span(r: &Refinement) -> Span {
@@ -2335,7 +2905,8 @@ fn pattern_span(p: &Pattern) -> Span {
         | Pattern::Int(_, s)
         | Pattern::Bool(_, s)
         | Pattern::Str(_, s)
-        | Pattern::Variant { span: s, .. } => *s,
+        | Pattern::Variant { span: s, .. }
+        | Pattern::Tuple(_, s) => *s,
     }
 }
 
@@ -2404,6 +2975,7 @@ fn token_desc(kind: &TokenKind) -> &'static str {
         TokenKind::RParen => "`)`",
         TokenKind::LBrace => "`{`",
         TokenKind::RBrace => "`}`",
+        TokenKind::HashLBrace => "`#{`",
         TokenKind::LBracket => "`[`",
         TokenKind::RBracket => "`]`",
         TokenKind::Comma => "`,`",
@@ -2422,6 +2994,11 @@ fn token_desc(kind: &TokenKind) -> &'static str {
         TokenKind::Star => "`*`",
         TokenKind::Slash => "`/`",
         TokenKind::Percent => "`%`",
+        TokenKind::Amp => "`&`",
+        TokenKind::Caret => "`^`",
+        TokenKind::Tilde => "`~`",
+        TokenKind::Shl => "`<<`",
+        TokenKind::Shr => "`>>`",
         TokenKind::Eq => "`=`",
         TokenKind::EqEq => "`==`",
         TokenKind::BangEq => "`!=`",

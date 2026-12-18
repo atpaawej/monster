@@ -191,6 +191,10 @@ pub enum TypeExpr {
         ret: Box<TypeExpr>,
         span: Span,
     },
+    Tuple {
+        elems: Vec<TypeExpr>,
+        span: Span,
+    },
     Unit(Span),
 }
 
@@ -199,9 +203,24 @@ impl TypeExpr {
         match self {
             TypeExpr::Named { span, .. } => *span,
             TypeExpr::Fn { span, .. } => *span,
+            TypeExpr::Tuple { span, .. } => *span,
             TypeExpr::Unit(span) => *span,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindPattern {
+    Wildcard(Span),
+    Ident {
+        name: String,
+        mutable: bool,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<BindPattern>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +234,12 @@ pub enum Stmt {
     Let {
         name: String,
         mutable: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    LetPattern {
+        pattern: BindPattern,
         ty: Option<TypeExpr>,
         value: Expr,
         span: Span,
@@ -245,6 +270,12 @@ pub enum Stmt {
     },
     For {
         var: String,
+        iter: ForIter,
+        body: Block,
+        span: Span,
+    },
+    ForPattern {
+        pattern: BindPattern,
         iter: ForIter,
         body: Block,
         span: Span,
@@ -284,6 +315,9 @@ pub enum ExprKind {
     Unit,
     Ident(String),
     List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
+    Set(Vec<Expr>),
     StructLit {
         name: String,
         type_args: Vec<TypeExpr>,
@@ -292,6 +326,10 @@ pub enum ExprKind {
     Field {
         base: Box<Expr>,
         name: String,
+    },
+    TupleIndex {
+        base: Box<Expr>,
+        index: usize,
     },
     Index {
         base: Box<Expr>,
@@ -305,6 +343,7 @@ pub enum ExprKind {
         base: Box<Expr>,
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
     },
     Call {
         callee: Box<Expr>,
@@ -385,12 +424,14 @@ pub enum Pattern {
         bindings: Vec<Pattern>,
         span: Span,
     },
+    Tuple(Vec<Pattern>, Span),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,12 +441,19 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Neq,
     Lt,
     Lte,
     Gt,
     Gte,
+    In,
+    NotIn,
     And,
     Or,
 }

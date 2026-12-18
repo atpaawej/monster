@@ -56,6 +56,7 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    HashLBrace,       // #{
     LBracket,
     RBracket,
     Comma,
@@ -76,6 +77,11 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    Amp,              // &
+    Caret,            // ^
+    Tilde,            // ~
+    Shl,              // <<
+    Shr,              // >>
     Eq,
     EqEq,
     BangEq,

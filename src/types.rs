@@ -15,6 +15,7 @@ pub enum Type {
     TcpConn,
     TcpListener,
     List(Box<Type>),
+    Tuple(Vec<Type>),
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
     Option(Box<Type>),
@@ -48,6 +49,10 @@ impl Type {
             Type::TcpConn => "TcpConn".into(),
             Type::TcpListener => "TcpListener".into(),
             Type::List(t) => format!("List[{}]", t.display_name()),
+            Type::Tuple(elems) => {
+                let ps: Vec<String> = elems.iter().map(|e| e.display_name()).collect();
+                format!("({})", ps.join(", "))
+            }
             Type::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
             Type::Set(t) => format!("Set[{}]", t.display_name()),
             Type::Option(t) => format!("Option[{}]", t.display_name()),

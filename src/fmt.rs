@@ -11,11 +11,15 @@ const PREC_COALESCE: u8 = 2;
 const PREC_OR: u8 = 3;
 const PREC_AND: u8 = 4;
 const PREC_CMP: u8 = 5;
-const PREC_ADD: u8 = 6;
-const PREC_MUL: u8 = 7;
-const PREC_UNARY: u8 = 8;
-const PREC_POSTFIX: u8 = 9;
-const PREC_ATOM: u8 = 10;
+const PREC_BIT_OR: u8 = 6;
+const PREC_BIT_XOR: u8 = 7;
+const PREC_BIT_AND: u8 = 8;
+const PREC_SHIFT: u8 = 9;
+const PREC_ADD: u8 = 10;
+const PREC_MUL: u8 = 11;
+const PREC_UNARY: u8 = 12;
+const PREC_POSTFIX: u8 = 13;
+const PREC_ATOM: u8 = 14;
 
 /// Format a parsed Monster `Program` into canonical Monster source code.
 pub fn format_program(program: &Program) -> String {
@@ -401,6 +405,38 @@ fn fmt_type_expr(ty: &TypeExpr, out: &mut String) {
             out.push_str(") -> ");
             fmt_type_expr(ret, out);
         }
+        TypeExpr::Tuple { elems, .. } => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_type_expr(e, out);
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn fmt_bind_pattern(pat: &BindPattern, out: &mut String) {
+    match pat {
+        BindPattern::Wildcard(_) => out.push('_'),
+        BindPattern::Ident { name, mutable, .. } => {
+            if *mutable {
+                out.push_str("mut ");
+            }
+            out.push_str(name);
+        }
+        BindPattern::Tuple { elems, .. } => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_bind_pattern(e, out);
+            }
+            out.push(')');
+        }
     }
 }
 
@@ -433,6 +469,18 @@ fn fmt_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
                 out.push_str("mut ");
             }
             out.push_str(name);
+            if let Some(t) = ty {
+                out.push_str(": ");
+                fmt_type_expr(t, out);
+            }
+            out.push_str(" = ");
+            fmt_expr(value, PREC_LOWEST, indent, false, out);
+        }
+        Stmt::LetPattern {
+            pattern, ty, value, ..
+        } => {
+            out.push_str("let ");
+            fmt_bind_pattern(pattern, out);
             if let Some(t) = ty {
                 out.push_str(": ");
                 fmt_type_expr(t, out);
@@ -489,6 +537,32 @@ fn fmt_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             out.push(' ');
             fmt_block(body, indent, out);
         }
+        Stmt::ForPattern {
+            pattern,
+            iter,
+            body,
+            ..
+        } => {
+            out.push_str("for ");
+            fmt_bind_pattern(pattern, out);
+            out.push_str(" in ");
+            match iter {
+                ForIter::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    fmt_expr(start, PREC_LOWEST, indent, true, out);
+                    out.push_str(if *inclusive { "..=" } else { ".." });
+                    fmt_expr(end, PREC_LOWEST, indent, true, out);
+                }
+                ForIter::Expr(e) => {
+                    fmt_expr(e, PREC_LOWEST, indent, true, out);
+                }
+            }
+            out.push(' ');
+            fmt_block(body, indent, out);
+        }
         Stmt::Expr(e) => {
             fmt_expr(e, PREC_LOWEST, indent, false, out);
         }
@@ -509,13 +583,25 @@ fn expr_prec(kind: &ExprKind) -> u8 {
         ExprKind::Binary { op, .. } => match op {
             BinOp::Or => PREC_OR,
             BinOp::And => PREC_AND,
-            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => PREC_CMP,
+            BinOp::Eq
+            | BinOp::Neq
+            | BinOp::Lt
+            | BinOp::Lte
+            | BinOp::Gt
+            | BinOp::Gte
+            | BinOp::In
+            | BinOp::NotIn => PREC_CMP,
+            BinOp::BitOr => PREC_BIT_OR,
+            BinOp::BitXor => PREC_BIT_XOR,
+            BinOp::BitAnd => PREC_BIT_AND,
+            BinOp::Shl | BinOp::Shr => PREC_SHIFT,
             BinOp::Add | BinOp::Sub => PREC_ADD,
             BinOp::Mul | BinOp::Div | BinOp::Mod => PREC_MUL,
         },
         ExprKind::Unary { .. } => PREC_UNARY,
         ExprKind::Try(_)
         | ExprKind::Field { .. }
+        | ExprKind::TupleIndex { .. }
         | ExprKind::Index { .. }
         | ExprKind::IndexMulti { .. }
         | ExprKind::Slice { .. }
@@ -528,6 +614,9 @@ fn expr_prec(kind: &ExprKind) -> u8 {
         | ExprKind::Unit
         | ExprKind::Ident(_)
         | ExprKind::List(_)
+        | ExprKind::Tuple(_)
+        | ExprKind::Map(_)
+        | ExprKind::Set(_)
         | ExprKind::StructLit { .. } => PREC_ATOM,
     }
 }
@@ -592,6 +681,46 @@ fn fmt_expr_inner(
             }
             out.push(']');
         }
+        ExprKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(e, PREC_LOWEST, indent, false, out);
+            }
+            out.push(')');
+        }
+        ExprKind::Map(entries) => {
+            if entries.is_empty() {
+                out.push_str("{:}");
+            } else {
+                out.push_str("{ ");
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_expr(k, PREC_LOWEST, indent, false, out);
+                    out.push_str(": ");
+                    fmt_expr(v, PREC_LOWEST, indent, false, out);
+                }
+                out.push_str(" }");
+            }
+        }
+        ExprKind::Set(elems) => {
+            if elems.is_empty() {
+                out.push_str("#{}");
+            } else {
+                out.push_str("#{ ");
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_expr(e, PREC_LOWEST, indent, false, out);
+                }
+                out.push_str(" }");
+            }
+        }
         ExprKind::StructLit {
             name,
             type_args,
@@ -643,6 +772,10 @@ fn fmt_expr_inner(
             out.push('.');
             out.push_str(name);
         }
+        ExprKind::TupleIndex { base, index } => {
+            fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
+            let _ = write!(out, ".{}", index);
+        }
         ExprKind::Index { base, index } => {
             fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
             out.push('[');
@@ -660,7 +793,12 @@ fn fmt_expr_inner(
             }
             out.push(']');
         }
-        ExprKind::Slice { base, start, end } => {
+        ExprKind::Slice {
+            base,
+            start,
+            end,
+            step,
+        } => {
             fmt_expr(base, PREC_POSTFIX, indent, no_struct_lit, out);
             out.push('[');
             if let Some(s) = start {
@@ -669,6 +807,10 @@ fn fmt_expr_inner(
             out.push(':');
             if let Some(e) = end {
                 fmt_expr(e, PREC_LOWEST, indent, false, out);
+            }
+            if let Some(st) = step {
+                out.push(':');
+                fmt_expr(st, PREC_LOWEST, indent, false, out);
             }
             out.push(']');
         }
@@ -701,6 +843,10 @@ fn fmt_expr_inner(
             }
             UnaryOp::Not => {
                 out.push_str("not ");
+                fmt_expr(expr, PREC_UNARY, indent, no_struct_lit, out);
+            }
+            UnaryOp::BitNot => {
+                out.push('~');
                 fmt_expr(expr, PREC_UNARY, indent, no_struct_lit, out);
             }
         },
@@ -871,6 +1017,16 @@ fn fmt_pattern(pat: &Pattern, out: &mut String) {
                 out.push(')');
             }
         }
+        Pattern::Tuple(elems, _) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_pattern(e, out);
+            }
+            out.push(')');
+        }
     }
 }
 
@@ -924,12 +1080,19 @@ fn bin_op_str(op: BinOp) -> &'static str {
         BinOp::Mul => "*",
         BinOp::Div => "/",
         BinOp::Mod => "%",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
         BinOp::Eq => "==",
         BinOp::Neq => "!=",
         BinOp::Lt => "<",
         BinOp::Lte => "<=",
         BinOp::Gt => ">",
         BinOp::Gte => ">=",
+        BinOp::In => "in",
+        BinOp::NotIn => "not in",
         BinOp::And => "and",
         BinOp::Or => "or",
     }

@@ -639,6 +639,10 @@ fn fmt_type_expr(ty: &monster::ast::TypeExpr) -> String {
             let ps: Vec<String> = params.iter().map(fmt_type_expr).collect();
             format!("fn({}) -> {}", ps.join(", "), fmt_type_expr(ret))
         }
+        monster::ast::TypeExpr::Tuple { elems, .. } => {
+            let ps: Vec<String> = elems.iter().map(fmt_type_expr).collect();
+            format!("({})", ps.join(", "))
+        }
         monster::ast::TypeExpr::Named { name, args, .. } => {
             if args.is_empty() {
                 name.clone()

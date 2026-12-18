@@ -736,9 +736,10 @@ fn find_call_callee_ident_at<'a>(program: &'a Program, offset: usize) -> Option<
 fn find_call_in_block<'a>(block: &'a Block, offset: usize) -> Option<&'a str> {
     for stmt in &block.stmts {
         let found = match stmt {
-            Stmt::Let { value, .. } | Stmt::Fail { value, .. } | Stmt::Expr(value) => {
-                find_call_in_expr(value, offset)
-            }
+            Stmt::Let { value, .. }
+            | Stmt::LetPattern { value, .. }
+            | Stmt::Fail { value, .. }
+            | Stmt::Expr(value) => find_call_in_expr(value, offset),
             Stmt::Assign { target, value, .. } => {
                 find_call_in_expr(target, offset).or_else(|| find_call_in_expr(value, offset))
             }
@@ -747,7 +748,7 @@ fn find_call_in_block<'a>(block: &'a Block, offset: usize) -> Option<&'a str> {
                 find_call_in_expr(cond, offset).or_else(|| find_call_in_block(body, offset))
             }
             Stmt::Loop { body, .. } => find_call_in_block(body, offset),
-            Stmt::For { iter, body, .. } => {
+            Stmt::For { iter, body, .. } | Stmt::ForPattern { iter, body, .. } => {
                 let in_iter = match iter {
                     crate::ast::ForIter::Range { start, end, .. } => {
                         find_call_in_expr(start, offset).or_else(|| find_call_in_expr(end, offset))
@@ -779,13 +780,20 @@ fn find_call_in_expr<'a>(expr: &'a Expr, offset: usize) -> Option<&'a str> {
             find_call_in_expr(callee, offset)
                 .or_else(|| args.iter().find_map(|a| find_call_in_expr(a, offset)))
         }
-        ExprKind::List(es) => es.iter().find_map(|e| find_call_in_expr(e, offset)),
+        ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::Set(es) => {
+            es.iter().find_map(|e| find_call_in_expr(e, offset))
+        }
+        ExprKind::Map(entries) => entries
+            .iter()
+            .find_map(|(k, v)| find_call_in_expr(k, offset).or_else(|| find_call_in_expr(v, offset))),
         ExprKind::StructLit { fields, .. } => {
             fields.iter().find_map(|(_, e)| find_call_in_expr(e, offset))
         }
-        ExprKind::Field { base, .. } | ExprKind::Unary { expr: base, .. } | ExprKind::Try(base) | ExprKind::Spawn { expr: base } => {
-            find_call_in_expr(base, offset)
-        }
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleIndex { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Try(base)
+        | ExprKind::Spawn { expr: base } => find_call_in_expr(base, offset),
         ExprKind::FStr(parts) => parts.iter().find_map(|p| match p {
             FStrPart::Literal(_) => None,
             FStrPart::Expr(e) => find_call_in_expr(e, offset),
@@ -795,9 +803,15 @@ fn find_call_in_expr<'a>(expr: &'a Expr, offset: usize) -> Option<&'a str> {
         }
         ExprKind::IndexMulti { base, indices } => find_call_in_expr(base, offset)
             .or_else(|| indices.iter().find_map(|i| find_call_in_expr(i, offset))),
-        ExprKind::Slice { base, start, end } => find_call_in_expr(base, offset)
+        ExprKind::Slice {
+            base,
+            start,
+            end,
+            step,
+        } => find_call_in_expr(base, offset)
             .or_else(|| start.as_ref().and_then(|s| find_call_in_expr(s, offset)))
-            .or_else(|| end.as_ref().and_then(|e| find_call_in_expr(e, offset))),
+            .or_else(|| end.as_ref().and_then(|e| find_call_in_expr(e, offset)))
+            .or_else(|| step.as_ref().and_then(|st| find_call_in_expr(st, offset))),
         ExprKind::Binary { left, right, .. } => {
             find_call_in_expr(left, offset).or_else(|| find_call_in_expr(right, offset))
         }
